@@ -58,6 +58,7 @@ type appUI struct {
 	identity         agent.UserIdentity
 	stageFilterDraft string
 	stageFilterInit  bool
+	expandedTasks    map[string]bool
 	toastText        string
 	toastExp         time.Time
 }
@@ -606,6 +607,7 @@ type botReply struct {
 	isRunning  bool
 	isIssue    bool
 	isPass     bool
+	superseded bool
 }
 
 type taskCard struct {
@@ -907,19 +909,49 @@ func (u *appUI) renderKanbanTab(c *ui.Context, th *ui.Theme, st protocol.HubStat
 		})
 	}
 
-	// 5. Partition task cards into 3 Kanban columns: 待处理 / 执行中 / 已通过
+	// 5. Deduplicate self-alias avatars & mark superseded historical replies per (botOwner, botTag),
+	//    then partition task cards into 3 Kanban columns using ONLY each Bot's latest verdict.
 	var todoCards, doingCards, doneCards []*taskCard
 	for _, key := range taskOrder {
 		tc := taskMap[key]
+
+		// Collapse current user's Yunxiao name + Git/DisplayName alias into one avatar
+		if ident.YunxiaoName != "" && len(tc.members) > 1 {
+			hasYX := false
+			for _, m := range tc.members {
+				if m == ident.YunxiaoName {
+					hasYX = true
+					break
+				}
+			}
+			if hasYX {
+				var dedup []string
+				for _, m := range tc.members {
+					if m != ident.YunxiaoName && (m == ident.GitName || m == cfg.DisplayName) {
+						continue
+					}
+					dedup = append(dedup, m)
+				}
+				tc.members = dedup
+			}
+		}
+
+		seenBot := make(map[string]bool)
 		hasRunning, hasIssue, hasPass := false, false, false
-		for _, rep := range tc.replies {
-			if rep.isRunning {
+		for i := range tc.replies {
+			botKey := tc.replies[i].botOwner + "|" + tc.replies[i].botTag
+			if seenBot[botKey] {
+				tc.replies[i].superseded = true
+				continue
+			}
+			seenBot[botKey] = true
+			if tc.replies[i].isRunning {
 				hasRunning = true
 			}
-			if rep.isIssue {
+			if tc.replies[i].isIssue {
 				hasIssue = true
 			}
-			if rep.isPass {
+			if tc.replies[i].isPass {
 				hasPass = true
 			}
 		}
@@ -1096,40 +1128,67 @@ func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, do
 				}
 
 				// ── 3. 最近提交记录 ──
+				expanded := u.expandedTasks != nil && u.expandedTasks[card.key]
 				if len(card.commits) > 0 {
 					ui.Column(c).FillWidth().Padding(5, 7).Radius(6).Background(subtleBg).Gap(3).Children(func() {
 						ui.Text(c, fmt.Sprintf("最近提交 (%d)", len(card.commits))).FontSize(9.5).Bold().TextColor(th.TextMuted)
-						maxC := 3
+						maxC := 2
+						if expanded {
+							maxC = 5
+						}
 						if len(card.commits) < maxC {
 							maxC = len(card.commits)
 						}
 						for _, cm := range card.commits[:maxC] {
 							commit := cm
-							if ui.Column(c).FillWidth().Gap(1).Children(func() {
+							ui.Column(c).FillWidth().Gap(1).Children(func() {
 								ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
 									ui.Text(c, fmt.Sprintf("• %s %s", commit.ShortSHA, truncateHead(commit.Author, 8))).FontSize(9.5).Bold().TextColor(th.Text)
 									if commit.Timestamp != "" {
 										ui.Text(c, commit.Timestamp).FontSize(8.5).TextColor(th.TextMuted)
 									}
 								})
-								ui.Text(c, "  "+truncateHead(commit.Message, 28)).FontSize(9.5).TextColor(th.TextMuted)
-							}).Clicked() {
-								mygo.Clipboard.WriteText(commit.ShortSHA)
-								u.showToast("已复制 Commit " + commit.ShortSHA)
-							}
+								ui.Text(c, "  "+truncateHead(commit.Message, 26)).FontSize(9.5).TextColor(th.TextMuted)
+							})
 						}
 					})
 				}
 
-				// ── 4. 不同 Bot 的回复记录 ──
+				// ── 4. 不同 Bot 的回复记录 (默认只展示每个 Bot 最新结论，可展开历史) ──
 				if len(card.replies) > 0 {
-					ui.Column(c).FillWidth().Gap(4).Children(func() {
-						ui.Text(c, fmt.Sprintf("Bot 回复 (%d)", len(card.replies))).FontSize(9.5).Bold().TextColor(th.TextMuted)
-						maxR := 4
-						if len(card.replies) < maxR {
-							maxR = len(card.replies)
+					var visibleReplies []botReply
+					histCount := 0
+					for _, rp := range card.replies {
+						if rp.superseded {
+							histCount++
+							if expanded {
+								visibleReplies = append(visibleReplies, rp)
+							}
+						} else {
+							visibleReplies = append(visibleReplies, rp)
 						}
-						for _, rp := range card.replies[:maxR] {
+					}
+					ui.Column(c).FillWidth().Gap(4).Children(func() {
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+							ui.Text(c, fmt.Sprintf("Bot 回复 (%d)", len(card.replies))).FontSize(9.5).Bold().TextColor(th.TextMuted)
+							if histCount > 0 || len(card.commits) > 2 {
+								togTxt := fmt.Sprintf("展开历史 (+%d)", histCount)
+								if histCount == 0 {
+									togTxt = "展开提交"
+								}
+								if expanded {
+									togTxt = "收起"
+								}
+								ck := card.key
+								if ui.Button(c, togTxt).Clicked() {
+									if u.expandedTasks == nil {
+										u.expandedTasks = make(map[string]bool)
+									}
+									u.expandedTasks[ck] = !u.expandedTasks[ck]
+								}
+							}
+						})
+						for _, rp := range visibleReplies {
 							reply := rp
 							ui.Column(c).FillWidth().Padding(6, 7).Radius(6).Background(subtleBg).Border(1, cardBorder).Gap(3).Children(func() {
 								ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(4).Children(func() {
@@ -1139,7 +1198,13 @@ func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, do
 										})
 										ui.Text(c, truncateHead(reply.botOwner, 8)+" Bot").FontSize(10).Bold().TextColor(th.Text)
 									})
-									u.pill(c, reply.badgeText, reply.badgeColor, th.Dark)
+									badgeTxt := reply.badgeText
+									badgeCol := reply.badgeColor
+									if reply.superseded {
+										badgeTxt = "历史·" + badgeTxt
+										badgeCol = th.TextMuted
+									}
+									u.pill(c, badgeTxt, badgeCol, th.Dark)
 								})
 								if reply.meta != "" {
 									ui.Text(c, reply.botTag+" · "+reply.meta).FontSize(9).TextColor(th.TextMuted)
@@ -1157,7 +1222,7 @@ func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, do
 									})
 								}
 
-								if (reply.canAutoFix && reply.reportID != "") || reply.fixPrompt != "" {
+								if !reply.superseded && !reply.isPass && ((reply.canAutoFix && reply.reportID != "") || reply.fixPrompt != "") {
 									ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
 										if reply.canAutoFix && reply.reportID != "" {
 											rid := reply.reportID
