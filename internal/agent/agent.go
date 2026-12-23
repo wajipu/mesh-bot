@@ -1423,11 +1423,15 @@ func allFilesIgnored(files, globs []string) bool {
 }
 
 func appendLiveLine(lines []string, line string, maxLines int) []string {
-	r := []rune(strings.TrimSpace(line))
-	if len(r) > 120 {
-		line = string(r[:120]) + "…"
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || strings.HasPrefix(trimmed, "hook: PreToolUse") || strings.HasPrefix(trimmed, "hook: PostToolUse") {
+		return lines
 	}
-	lines = append(lines, line)
+	r := []rune(trimmed)
+	if len(r) > 120 {
+		trimmed = string(r[:120]) + "…"
+	}
+	lines = append(lines, trimmed)
 	if len(lines) > maxLines {
 		lines = lines[len(lines)-maxLines:]
 	}

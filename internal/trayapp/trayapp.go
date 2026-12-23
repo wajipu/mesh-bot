@@ -546,205 +546,227 @@ func (u *appUI) renderOverviewTab(c *ui.Context, th *ui.Theme, st protocol.HubSt
 	runningReviews, runningConflicts := collectRunningTasks(st)
 	totalRunning := len(runningReviews) + len(runningConflicts)
 	if totalRunning > 0 {
-		u.sectionHeader(c, th, fmt.Sprintf("执行中 (%d)", totalRunning), "", nil)
-		runningBg := th.Accent
-		runningBg.A = 26
-		runningBorder := th.Accent
-		runningBorder.A = 90
-		ui.Column(c).FillWidth().Gap(8).Children(func() {
-			for _, r := range runningReviews {
-				elapsed := int(time.Since(r.CreatedAt).Seconds())
-				if elapsed < 0 {
-					elapsed = 0
-				}
-				stage := emptyOr(r.Stage, "AI 审查中...")
-				ui.Column(c).FillWidth().Padding(10, 12).Radius(10).Background(runningBg).Border(1, runningBorder).Gap(4).Children(func() {
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-						ui.Text(c, fmt.Sprintf("%s 的 Bot · %s", r.DisplayName, r.RepoName)).FontSize(12.5).Bold().TextColor(th.Text)
-						u.pill(c, fmt.Sprintf("已运行 %ds", elapsed), th.Accent, th.Dark)
-					})
-					ui.Text(c, fmt.Sprintf("%s · %s (%s)", r.Branch, stage, r.Provider)).FontSize(11).TextColor(th.TextMuted)
-					u.renderLiveLinesBox(c, th, r.LiveLines)
-				})
-			}
-			for _, cp := range runningConflicts {
-				elapsed := int(time.Since(cp.CreatedAt).Seconds())
-				if elapsed < 0 {
-					elapsed = 0
-				}
-				stage := emptyOr(cp.Stage, "跨人冲突检测中...")
-				ui.Column(c).FillWidth().Padding(10, 12).Radius(10).Background(runningBg).Border(1, runningBorder).Gap(4).Children(func() {
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-						ui.Text(c, fmt.Sprintf("%s 护盘 · %s ↔ %s", cp.TargetName, cp.SourceName, cp.TargetName)).FontSize(12.5).Bold().TextColor(th.Text)
-						u.pill(c, fmt.Sprintf("已运行 %ds", elapsed), th.Accent, th.Dark)
-					})
-					ui.Text(c, fmt.Sprintf("%s · %s", cp.RepoName, stage)).FontSize(11).TextColor(th.TextMuted)
-					u.renderLiveLinesBox(c, th, cp.LiveLines)
-				})
-			}
-		})
-	}
-
-	// Section 1: Online Peers
-	u.sectionHeader(c, th, fmt.Sprintf("内网队友 (%d)", len(st.Peers)), "", nil)
-	if len(st.Peers) == 0 {
-		u.emptyCard(c, th, subtleBg, cardBorder, "暂无在线队友", "点击底部「复制地址」发给内网同事接入")
-	} else {
-		ui.Column(c).FillWidth().Gap(8).Children(func() {
-			for _, p := range st.Peers {
-				peer := p
-				isMe := peer.PeerID == cfg.PeerID
-				name := peer.DisplayName
-				if isMe {
-					name += " (我)"
-				}
-				dotColor := th.TextMuted
-				statusTxt := "离线"
-				if peer.Online {
-					dotColor = th.Success
-					statusTxt = "在线"
-				}
-				repoLine := "暂未添加监听项目"
-				if len(peer.Repos) > 0 {
-					r0 := peer.Repos[0]
-					repoLine = fmt.Sprintf("%s @ %s", r0.RepoName, r0.Branch)
-					if r0.IsDirty {
-						repoLine += " · WIP"
+		ui.Column(c).FillWidth().Gap(6).Children(func() {
+			u.sectionHeader(c, th, fmt.Sprintf("执行中 (%d)", totalRunning), "", nil)
+			runningBg := th.Accent
+			runningBg.A = 24
+			runningBorder := th.Accent
+			runningBorder.A = 85
+			ui.Column(c).FillWidth().Gap(6).Children(func() {
+				for _, r := range runningReviews {
+					elapsed := int(time.Since(r.CreatedAt).Seconds())
+					if elapsed < 0 {
+						elapsed = 0
 					}
-					if len(peer.Repos) > 1 {
-						repoLine += fmt.Sprintf(" (+%d)", len(peer.Repos)-1)
-					}
-				}
-
-				ui.Row(c).FillWidth().Padding(10, 12).Radius(10).Background(cardBg).Border(1, cardBorder).
-					AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10).Children(func() {
-					ui.Row(c).Gap(10).AlignItems(ui.Center).Grow(1).Children(func() {
-						ui.Avatar(c, peer.DisplayName, nil)
-						ui.Column(c).Gap(2).Grow(1).Children(func() {
-							ui.Text(c, name).FontSize(13).Bold().TextColor(th.Text)
-							ui.Text(c, repoLine).FontSize(11).TextColor(th.TextMuted)
+					stage := emptyOr(r.Stage, "AI 审查中...")
+					ui.Column(c).FillWidth().Padding(8, 11).Radius(9).Background(runningBg).Border(1, runningBorder).Gap(4).Children(func() {
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+							ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+								ui.Text(c, fmt.Sprintf("%s · %s", r.DisplayName, r.RepoName)).FontSize(12.5).Bold().TextColor(th.Text)
+								ui.Text(c, fmt.Sprintf("(%s · %s)", r.Branch, stage)).FontSize(11).TextColor(th.TextMuted)
+							})
+							u.pill(c, fmt.Sprintf("已运行 %ds", elapsed), th.Accent, th.Dark)
 						})
+						u.renderLiveLinesBox(c, th, r.LiveLines)
 					})
-					u.pill(c, statusTxt, dotColor, th.Dark)
-				})
-			}
-		})
-	}
-
-	// Section 2: Watched Projects
-	ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-		ui.Text(c, fmt.Sprintf("监听项目 (%d/%d)", countEnabledRepos(cfg.Repos), len(cfg.Repos))).
-			FontSize(11.5).Bold().TextColor(th.TextMuted)
-		ui.Row(c).Gap(6).Children(func() {
-			if u.ag.YunxiaoAvailable() {
-				yxLabel := "从云效选择"
-				if u.yxPickerOpen {
-					yxLabel = "收起云效"
 				}
-				if ui.Button(c, yxLabel).Clicked() {
-					u.yxPickerOpen = !u.yxPickerOpen
-					if u.yxPickerOpen && len(u.yxRepos) == 0 && !u.yxLoading {
-						go u.loadYunxiaoRepos(u.yxSearch)
+				for _, cp := range runningConflicts {
+					elapsed := int(time.Since(cp.CreatedAt).Seconds())
+					if elapsed < 0 {
+						elapsed = 0
 					}
-				}
-			}
-			if ui.Button(c, "+ 本地项目").Clicked() {
-				go func() {
-					paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-						Title:       "选择要监听的 Git 项目目录",
-						Directory:   true,
-						Multiple:    false,
-						ButtonLabel: "添加监听",
-					})
-					if err != nil || len(paths) == 0 {
-						return
-					}
-					if rc, err := u.ag.AddRepo(u.ctx, paths[0], true); err != nil {
-						u.showToast("添加失败: " + err.Error())
-					} else {
-						u.showToast("已添加项目 " + rc.Name)
-					}
-				}()
-			}
-		})
-	})
-
-	// Inline Yunxiao Codeup Repo Picker
-	if u.yxPickerOpen {
-		u.renderYunxiaoPicker(c, th, cfg, cardBg, cardBorder, subtleBg)
-	}
-
-	if len(cfg.Repos) == 0 {
-		ui.Column(c).FillWidth().Padding(16).Radius(10).Background(subtleBg).Border(1, cardBorder).
-			AlignItems(ui.Center).Gap(8).Children(func() {
-			ui.Text(c, "尚未添加要监听的 Git 项目").FontSize(12.5).TextColor(th.Text)
-			ui.Text(c, "MeshBot 仅监听你显式添加的项目，不扫描系统其他目录").FontSize(11).TextColor(th.TextMuted)
-			if ui.PrimaryButton(c, "+ 添加第一个项目").Clicked() {
-				go func() {
-					paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-						Title:       "选择要监听的 Git 项目目录",
-						Directory:   true,
-						Multiple:    false,
-						ButtonLabel: "添加监听",
-					})
-					if err != nil || len(paths) == 0 {
-						return
-					}
-					if rc, err := u.ag.AddRepo(u.ctx, paths[0], true); err != nil {
-						u.showToast("添加失败: " + err.Error())
-					} else {
-						u.showToast("已添加项目 " + rc.Name)
-					}
-				}()
-			}
-		})
-	} else {
-		ui.Column(c).FillWidth().Gap(8).Children(func() {
-			for _, r := range cfg.Repos {
-				rc := r
-				on := rc.IsEnabled()
-				ui.Column(c).FillWidth().Padding(10, 12).Radius(10).Background(cardBg).Border(1, cardBorder).Gap(6).Children(func() {
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-						ui.Column(c).Gap(2).Grow(1).Children(func() {
-							ui.Text(c, emptyOr(rc.Name, rc.Path)).FontSize(13).Bold().TextColor(th.Text)
-							ui.Text(c, truncatePath(rc.Path, 70)).FontSize(10.5).TextColor(th.TextMuted)
+					stage := emptyOr(cp.Stage, "跨人冲突检测中...")
+					ui.Column(c).FillWidth().Padding(8, 11).Radius(9).Background(runningBg).Border(1, runningBorder).Gap(4).Children(func() {
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+							ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+								ui.Text(c, fmt.Sprintf("%s 护盘 · %s ↔ %s", cp.TargetName, cp.SourceName, cp.TargetName)).FontSize(12.5).Bold().TextColor(th.Text)
+								ui.Text(c, fmt.Sprintf("(%s · %s)", cp.RepoName, stage)).FontSize(11).TextColor(th.TextMuted)
+							})
+							u.pill(c, fmt.Sprintf("已运行 %ds", elapsed), th.Accent, th.Dark)
 						})
-						if ui.Switch(c, &on).Clicked() {
-							u.ag.ToggleRepoEnabled(rc.Path)
-						}
+						u.renderLiveLinesBox(c, th, cp.LiveLines)
 					})
-					ui.Row(c).Gap(6).Children(func() {
-						if ui.Button(c, "立即扫描").Clicked() {
-							go u.ag.ScanAndPublishRepo(u.ctx, rc, true)
-							u.showToast("正在扫描 " + rc.Name)
-						}
-						if rc.YunxiaoRepoID > 0 {
-							brLabel := "云效分支"
-							if u.yxBranchRepo == rc.YunxiaoRepoID {
-								brLabel = "收起分支"
+				}
+			})
+		})
+	}
+
+	// Section 1: Online Peers (compact 3-column mini-card grid)
+	ui.Column(c).FillWidth().Gap(6).Children(func() {
+		u.sectionHeader(c, th, fmt.Sprintf("内网队友 (%d)", len(st.Peers)), "", nil)
+		if len(st.Peers) == 0 {
+			u.emptyCard(c, th, subtleBg, cardBorder, "暂无在线队友", "点击底部「复制地址」发给内网同事接入")
+		} else {
+			const cols = 3
+			ui.Column(c).FillWidth().Gap(8).Children(func() {
+				for i := 0; i < len(st.Peers); i += cols {
+					end := i + cols
+					if end > len(st.Peers) {
+						end = len(st.Peers)
+					}
+					rowPeers := st.Peers[i:end]
+					ui.Row(c).FillWidth().Gap(8).Children(func() {
+						for _, p := range rowPeers {
+							peer := p
+							isMe := peer.PeerID == cfg.PeerID
+							name := peer.DisplayName
+							if isMe {
+								name += " · 我"
 							}
-							if ui.Button(c, brLabel).Clicked() {
-								if u.yxBranchRepo == rc.YunxiaoRepoID {
-									u.yxBranchRepo = 0
-									u.yxBranches = nil
-								} else {
-									u.yxBranchRepo = rc.YunxiaoRepoID
-									go u.loadYunxiaoBranches(rc.YunxiaoRepoID)
+							dotColor := th.TextMuted
+							statusTxt := "离线"
+							if peer.Online {
+								dotColor = th.Success
+								statusTxt = "在线"
+							}
+							repoLine := "未选项目"
+							branchLine := emptyOr(peer.AIProvider, "idle")
+							if len(peer.Repos) > 0 {
+								r0 := peer.Repos[0]
+								repoLine = r0.RepoName
+								branchLine = r0.Branch
+								if r0.IsDirty {
+									branchLine += " · WIP"
 								}
 							}
+							ui.Column(c).Grow(1).Padding(8, 10).Radius(9).Background(cardBg).Border(1, cardBorder).Gap(4).Children(func() {
+								ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(4).Children(func() {
+									ui.Row(c).Gap(6).AlignItems(ui.Center).Grow(1).Children(func() {
+										ui.Box(c).Size(7, 7).Radius(4).Background(dotColor)
+										ui.Text(c, truncateHead(name, 12)).FontSize(12).Bold().TextColor(th.Text)
+									})
+									u.pill(c, statusTxt, dotColor, th.Dark)
+								})
+								ui.Text(c, truncateHead(repoLine, 20)).FontSize(11).TextColor(th.Text)
+								ui.Text(c, truncateHead(branchLine, 24)).FontSize(10).TextColor(th.TextMuted)
+							})
 						}
-						if ui.Button(c, "移除").Clicked() {
-							go u.ag.RemoveRepo(rc.Path)
-							u.showToast("已移除 " + rc.Name)
+						// Fill empty grid slots so cards stay uniform width
+						for pad := len(rowPeers); pad < cols; pad++ {
+							ui.Box(c).Grow(1)
 						}
 					})
-					if rc.YunxiaoRepoID > 0 && u.yxBranchRepo == rc.YunxiaoRepoID {
-						u.renderYunxiaoBranchTree(c, th, rc.YunxiaoRepoID, subtleBg, cardBorder)
+				}
+			})
+		}
+	})
+
+	// Section 2: Watched Projects (compact header + single-row cards)
+	ui.Column(c).FillWidth().Gap(6).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+			ui.Text(c, fmt.Sprintf("监听项目 (%d/%d)", countEnabledRepos(cfg.Repos), len(cfg.Repos))).
+				FontSize(11.5).Bold().TextColor(th.TextMuted)
+			ui.Row(c).Gap(6).Children(func() {
+				if u.ag.YunxiaoAvailable() {
+					yxLabel := "从云效选择"
+					if u.yxPickerOpen {
+						yxLabel = "收起云效"
 					}
-				})
-			}
+					if ui.Button(c, yxLabel).Clicked() {
+						u.yxPickerOpen = !u.yxPickerOpen
+						if u.yxPickerOpen && len(u.yxRepos) == 0 && !u.yxLoading {
+							go u.loadYunxiaoRepos(u.yxSearch)
+						}
+					}
+				}
+				if ui.Button(c, "+ 本地项目").Clicked() {
+					go func() {
+						paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+							Title:       "选择要监听的 Git 项目目录",
+							Directory:   true,
+							Multiple:    false,
+							ButtonLabel: "添加监听",
+						})
+						if err != nil || len(paths) == 0 {
+							return
+						}
+						if rc, err := u.ag.AddRepo(u.ctx, paths[0], true); err != nil {
+							u.showToast("添加失败: " + err.Error())
+						} else {
+							u.showToast("已添加项目 " + rc.Name)
+						}
+					}()
+				}
+			})
 		})
-	}
+
+		// Inline Yunxiao Codeup Repo Picker
+		if u.yxPickerOpen {
+			u.renderYunxiaoPicker(c, th, cfg, cardBg, cardBorder, subtleBg)
+		}
+
+		if len(cfg.Repos) == 0 {
+			ui.Column(c).FillWidth().Padding(14).Radius(9).Background(subtleBg).Border(1, cardBorder).
+				AlignItems(ui.Center).Gap(6).Children(func() {
+				ui.Text(c, "尚未添加要监听的 Git 项目").FontSize(12.5).TextColor(th.Text)
+				ui.Text(c, "MeshBot 仅监听你显式添加的项目，不扫描系统其他目录").FontSize(11).TextColor(th.TextMuted)
+				if ui.PrimaryButton(c, "+ 添加第一个项目").Clicked() {
+					go func() {
+						paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+							Title:       "选择要监听的 Git 项目目录",
+							Directory:   true,
+							Multiple:    false,
+							ButtonLabel: "添加监听",
+						})
+						if err != nil || len(paths) == 0 {
+							return
+						}
+						if rc, err := u.ag.AddRepo(u.ctx, paths[0], true); err != nil {
+							u.showToast("添加失败: " + err.Error())
+						} else {
+							u.showToast("已添加项目 " + rc.Name)
+						}
+					}()
+				}
+			})
+		} else {
+			ui.Column(c).FillWidth().Gap(6).Children(func() {
+				for _, r := range cfg.Repos {
+					rc := r
+					on := rc.IsEnabled()
+					ui.Column(c).FillWidth().Padding(8, 11).Radius(9).Background(cardBg).Border(1, cardBorder).Gap(6).Children(func() {
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+							ui.Column(c).Gap(1).Grow(1).Children(func() {
+								ui.Text(c, emptyOr(rc.Name, rc.Path)).FontSize(12.5).Bold().TextColor(th.Text)
+								ui.Text(c, truncatePath(rc.Path, 44)).FontSize(10).TextColor(th.TextMuted)
+							})
+							ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
+								if ui.Button(c, "扫描").Clicked() {
+									go u.ag.ScanAndPublishRepo(u.ctx, rc, true)
+									u.showToast("正在扫描 " + rc.Name)
+								}
+								if rc.YunxiaoRepoID > 0 {
+									brLabel := "分支"
+									if u.yxBranchRepo == rc.YunxiaoRepoID {
+										brLabel = "收起"
+									}
+									if ui.Button(c, brLabel).Clicked() {
+										if u.yxBranchRepo == rc.YunxiaoRepoID {
+											u.yxBranchRepo = 0
+											u.yxBranches = nil
+										} else {
+											u.yxBranchRepo = rc.YunxiaoRepoID
+											go u.loadYunxiaoBranches(rc.YunxiaoRepoID)
+										}
+									}
+								}
+								if ui.Button(c, "移除").Clicked() {
+									go u.ag.RemoveRepo(rc.Path)
+									u.showToast("已移除 " + rc.Name)
+								}
+								if ui.Switch(c, &on).Clicked() {
+									u.ag.ToggleRepoEnabled(rc.Path)
+								}
+							})
+						})
+						if rc.YunxiaoRepoID > 0 && u.yxBranchRepo == rc.YunxiaoRepoID {
+							u.renderYunxiaoBranchTree(c, th, rc.YunxiaoRepoID, subtleBg, cardBorder)
+						}
+					})
+				}
+			})
+		}
+	})
 }
 
 func (u *appUI) loadYunxiaoRepos(search string) {
