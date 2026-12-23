@@ -7,7 +7,9 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"regexp"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -31,9 +33,10 @@ type Hub struct {
 	mu          sync.RWMutex
 	peers       map[string]*protocol.PeerInfo
 	snapshots   map[string]protocol.ChangeSnapshot // key: peerID + "|" + repoID
-	reviews     []protocol.ReviewReport
-	conflicts   []protocol.ConflictReport
-	subscribers map[*sseClient]struct{}
+	reviews        []protocol.ReviewReport
+	conflicts      []protocol.ConflictReport
+	threadMessages []protocol.ThreadMessage
+	subscribers    map[*sseClient]struct{}
 	feishu       *notify.FeishuClient
 	feishuCancel context.CancelFunc
 	notifiedIDs  map[string]bool
@@ -69,6 +72,7 @@ func (h *Hub) SetFeishu(client *notify.FeishuClient) {
 			TriggerRecheck:  h.BroadcastAllSnapshots,
 			ResolveConflict: h.ResolveConflict,
 			ResolveDecision: h.ResolveDecision,
+			OnGroupMessage:  h.RecordThreadMessage,
 		})
 		return
 	}
@@ -208,7 +212,42 @@ func (h *Hub) Shutdown(ctx context.Context) error {
 	return h.server.Shutdown(ctx)
 }
 
-// SetTeamSettings updates shared non-secret team settings (stage_filter, feishu_chat_id)
+var hubIssueKeyRe = regexp.MustCompile(`\b([A-Z]{2,8}-\d+)\b`)
+
+// RecordThreadMessage links an incoming Feishu group/thread message to its task card
+// and broadcasts it to all connected peers.
+func (h *Hub) RecordThreadMessage(tm protocol.ThreadMessage) {
+	h.mu.Lock()
+	if tm.IssueKey == "" && tm.RootID != "" {
+		for issueKey, rootID := range h.teamSettings.IssueThreads {
+			if rootID == tm.RootID {
+				tm.IssueKey = issueKey
+				break
+			}
+		}
+	}
+	if tm.IssueKey == "" {
+		if m := hubIssueKeyRe.FindStringSubmatch(strings.ToUpper(tm.Text)); len(m) == 2 {
+			tm.IssueKey = m[1]
+		}
+	}
+	if tm.CreatedAt.IsZero() {
+		tm.CreatedAt = time.Now().UTC()
+	}
+	h.threadMessages = append([]protocol.ThreadMessage{tm}, h.threadMessages...)
+	if len(h.threadMessages) > 100 {
+		h.threadMessages = h.threadMessages[:100]
+	}
+	h.mu.Unlock()
+
+	h.broadcast(protocol.HubEvent{
+		Type:      protocol.EventThreadMessage,
+		Timestamp: time.Now().UTC(),
+		Payload:   tm,
+	}, "")
+}
+
+// SetTeamSettings updates shared non-secret team settings (stage_filter, feishu_chat_id, issue_threads)
 // and broadcasts them to all connected peers.
 func (h *Hub) SetTeamSettings(ts protocol.TeamSettings) {
 	h.mu.Lock()
@@ -218,7 +257,26 @@ func (h *Hub) SetTeamSettings(ts protocol.TeamSettings) {
 	if ts.FeishuChatID != "" {
 		h.teamSettings.FeishuChatID = ts.FeishuChatID
 	}
-	cp := h.teamSettings
+	if len(ts.IssueThreads) > 0 {
+		if h.teamSettings.IssueThreads == nil {
+			h.teamSettings.IssueThreads = make(map[string]string)
+		}
+		for k, v := range ts.IssueThreads {
+			if k != "" && v != "" {
+				h.teamSettings.IssueThreads[k] = v
+			}
+		}
+	}
+	cp := protocol.TeamSettings{
+		StageFilter:  h.teamSettings.StageFilter,
+		FeishuChatID: h.teamSettings.FeishuChatID,
+	}
+	if len(h.teamSettings.IssueThreads) > 0 {
+		cp.IssueThreads = make(map[string]string, len(h.teamSettings.IssueThreads))
+		for k, v := range h.teamSettings.IssueThreads {
+			cp.IssueThreads[k] = v
+		}
+	}
 	h.mu.Unlock()
 
 	h.broadcast(protocol.HubEvent{
@@ -278,19 +336,30 @@ func (h *Hub) StateSnapshot() protocol.HubState {
 
 	reviews := append([]protocol.ReviewReport(nil), h.reviews...)
 	conflicts := append([]protocol.ConflictReport(nil), h.conflicts...)
+	threads := append([]protocol.ThreadMessage(nil), h.threadMessages...)
 	var ts *protocol.TeamSettings
-	if h.teamSettings.StageFilter != "" || h.teamSettings.FeishuChatID != "" {
-		cp := h.teamSettings
+	if h.teamSettings.StageFilter != "" || h.teamSettings.FeishuChatID != "" || len(h.teamSettings.IssueThreads) > 0 {
+		cp := protocol.TeamSettings{
+			StageFilter:  h.teamSettings.StageFilter,
+			FeishuChatID: h.teamSettings.FeishuChatID,
+		}
+		if len(h.teamSettings.IssueThreads) > 0 {
+			cp.IssueThreads = make(map[string]string, len(h.teamSettings.IssueThreads))
+			for k, v := range h.teamSettings.IssueThreads {
+				cp.IssueThreads[k] = v
+			}
+		}
 		ts = &cp
 	}
 
 	return protocol.HubState{
-		Connected:    true,
-		TeamSettings: ts,
-		Peers:        peers,
-		Reviews:      reviews,
-		Conflicts:    conflicts,
-		UpdatedAt:    time.Now().UTC(),
+		Connected:      true,
+		TeamSettings:   ts,
+		Peers:          peers,
+		Reviews:        reviews,
+		Conflicts:      conflicts,
+		ThreadMessages: threads,
+		UpdatedAt:      time.Now().UTC(),
 	}
 }
 

@@ -562,15 +562,19 @@ func (a *Agent) CreateBotIssue(ctx context.Context, repoPath, subject, descripti
 			if statusLabel == "" {
 				statusLabel = "待处理"
 			}
-			_ = fc.SendIssueStageCard(ctx, notify.IssueStageEvent{
+			if rootID, serr := fc.SendIssueStageCard(ctx, notify.IssueStageEvent{
 				SerialNumber: item.SerialNumber,
 				Subject:      item.Subject,
 				WebURL:       item.WebURL,
 				RepoName:     repoName,
 				ActorName:    actor + " 的 Bot",
+				Assignee:     item.AssignedTo.Name,
 				NewStage:     statusLabel,
 				Summary:      description,
-			})
+				ThreadRootID: a.IssueThreadID(item.SerialNumber),
+			}); serr == nil && rootID != "" {
+				a.saveIssueThread(item.SerialNumber, rootID)
+			}
 		}
 	}
 	return item, nil
@@ -681,8 +685,9 @@ func (a *Agent) UpdateIssueStage(ctx context.Context, repoPath, workitemID, stag
 	feishuSynced := false
 	if syncFeishu {
 		if fc := notify.NewFeishuClient(fcfg); fc != nil {
-			if ferr := fc.SendIssueStageCard(ctx, notify.IssueStageEvent{
-				SerialNumber: nonEmpty(serial, wiID),
+			key := nonEmpty(serial, wiID)
+			if rootID, ferr := fc.SendIssueStageCard(ctx, notify.IssueStageEvent{
+				SerialNumber: key,
 				Subject:      subject,
 				WebURL:       webURL,
 				RepoName:     repoName,
@@ -690,9 +695,13 @@ func (a *Agent) UpdateIssueStage(ctx context.Context, repoPath, workitemID, stag
 				PrevStage:    prevStage,
 				NewStage:     newStage,
 				Summary:      summary,
+				ThreadRootID: a.IssueThreadID(key),
 			}); ferr == nil {
 				feishuSynced = true
-				a.addLog("📣 已同步阶段流转卡片到飞书群 (%s → %s)", nonEmpty(serial, wiID), newStage)
+				if rootID != "" {
+					a.saveIssueThread(key, rootID)
+				}
+				a.addLog("📣 已在飞书群话题内同步阶段流转 (%s → %s)", key, newStage)
 			}
 		}
 	}
@@ -713,6 +722,70 @@ func (a *Agent) IssueNote(serial string) string {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.issueNotes[serial]
+}
+
+// IssueThreadID returns the shared Feishu thread root message_id (om_xxx) for a task, if created.
+func (a *Agent) IssueThreadID(serial string) string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.state.TeamSettings != nil && a.state.TeamSettings.IssueThreads != nil {
+		return a.state.TeamSettings.IssueThreads[serial]
+	}
+	return ""
+}
+
+func (a *Agent) saveIssueThread(serial, msgID string) {
+	if strings.TrimSpace(serial) == "" || strings.TrimSpace(msgID) == "" {
+		return
+	}
+	a.mu.Lock()
+	if a.state.TeamSettings == nil {
+		a.state.TeamSettings = &protocol.TeamSettings{}
+	}
+	if a.state.TeamSettings.IssueThreads == nil {
+		a.state.TeamSettings.IssueThreads = make(map[string]string)
+	}
+	a.state.TeamSettings.IssueThreads[serial] = msgID
+	a.mu.Unlock()
+
+	go func(k, v string) {
+		_ = a.postJSON(context.Background(), a.hubURL()+"/api/v1/team-settings", protocol.TeamSettings{
+			IssueThreads: map[string]string{k: v},
+		})
+	}(serial, msgID)
+}
+
+// CreateTaskTopic opens a dedicated Feishu group thread for a task (1 task = 1 thread)
+// and broadcasts the root message_id to all connected teammates via Hub.
+func (a *Agent) CreateTaskTopic(ctx context.Context, serial, subject, webURL, assignee string) (string, error) {
+	if existing := a.IssueThreadID(serial); existing != "" {
+		return existing, nil
+	}
+	a.mu.RLock()
+	fcfg := a.cfg.Feishu
+	actor := a.cfg.DisplayName
+	a.mu.RUnlock()
+
+	fc := notify.NewFeishuClient(fcfg)
+	if fc == nil {
+		return "", fmt.Errorf("未配置飞书群（请在 config.json 配置 feishu_webhook.chat_id）")
+	}
+	rootID, err := fc.SendTaskTopicRoot(ctx, notify.IssueStageEvent{
+		SerialNumber: serial,
+		Subject:      subject,
+		WebURL:       webURL,
+		Assignee:     assignee,
+		ActorName:    actor,
+	})
+	if err != nil {
+		return "", err
+	}
+	if rootID != "" {
+		a.saveIssueThread(serial, rootID)
+	}
+	a.addLog("💬 已在飞书群创建任务话题 %s（后续 AI 与相关人员均在话题内跟进）", serial)
+	a.notifyUI(nil)
+	return rootID, nil
 }
 
 // CreateYunxiaoMR opens a Yunxiao Codeup Merge Request (PR) targeting the dev branch and pauses (never auto-merges).
@@ -762,6 +835,24 @@ func (a *Agent) CreateYunxiaoMR(ctx context.Context, repoPath, targetBranch, tit
 		cr.WebURL = fmt.Sprintf("%s/change/%d", strings.TrimRight(targetRepo.WebURL(), "/"), cr.LocalID)
 	}
 	a.addLog("🔀 已创建云效 MR #%d (%s → %s)，等待人工合并: %s", cr.LocalID, cr.SourceBranch, cr.TargetBranch, cr.WebURL)
+	// If this task has a Feishu topic thread, post the MR link directly inside the thread
+	issueKey := targetRepo.LinkedIssueKey
+	if issueKey == "" {
+		issueKey = yunxiao.ExtractIssueKey(st.Branch, st.CommitMessage)
+	}
+	if threadID := a.IssueThreadID(issueKey); threadID != "" {
+		a.mu.RLock()
+		fcfg := a.cfg.Feishu
+		actor := a.cfg.DisplayName
+		a.mu.RUnlock()
+		if fc := notify.NewFeishuClient(fcfg); fc != nil {
+			mrMsg := fmt.Sprintf("🔀 **%s 的 Bot** 已创建云效 MR **#%d**（`%s` → `%s`），等待人工审核合并：\n%s",
+				actor, cr.LocalID, cr.SourceBranch, cr.TargetBranch, cr.WebURL)
+			go func(tid, msg string) {
+				_ = fc.ReplyInThread(context.Background(), tid, msg)
+			}(threadID, mrMsg)
+		}
+	}
 	a.notifyUI(nil)
 	return cr, nil
 }
@@ -1824,6 +1915,54 @@ func (a *Agent) handleHubEvent(ctx context.Context, evtType protocol.HubEventTyp
 		a.mu.Unlock()
 		a.applyTeamSettings(&ts)
 		a.notifyUI(nil)
+
+	case protocol.EventThreadMessage:
+		var tm protocol.ThreadMessage
+		if err := json.Unmarshal(payload, &tm); err != nil {
+			return
+		}
+		a.mu.Lock()
+		a.state.ThreadMessages = append([]protocol.ThreadMessage{tm}, a.state.ThreadMessages...)
+		if len(a.state.ThreadMessages) > 100 {
+			a.state.ThreadMessages = a.state.ThreadMessages[:100]
+		}
+		selfDisplay := strings.ToLower(strings.TrimSpace(a.cfg.DisplayName))
+		a.mu.Unlock()
+
+		// Check if any @mention targets this user (matching DisplayName or Yunxiao name)
+		id := a.ResolveIdentity(ctx)
+		mentionedMe := false
+		for _, m := range tm.Mentions {
+			ml := strings.ToLower(strings.TrimSpace(m))
+			if ml == "" {
+				continue
+			}
+			if (selfDisplay != "" && (strings.Contains(ml, selfDisplay) || strings.Contains(selfDisplay, ml))) ||
+				(id.YunxiaoName != "" && (strings.Contains(m, id.YunxiaoName) || strings.Contains(id.YunxiaoName, m))) ||
+				(id.GitName != "" && (strings.Contains(ml, strings.ToLower(id.GitName)) || strings.Contains(strings.ToLower(id.GitName), ml))) {
+				mentionedMe = true
+				break
+			}
+		}
+
+		tag := tm.IssueKey
+		if tag == "" {
+			tag = "飞书群"
+		}
+		a.addLog("💬 [%s] 飞书话题动态: %s", tag, tm.Text)
+
+		var notif *protocol.Notification
+		if mentionedMe {
+			notif = &protocol.Notification{
+				ID:        newID("notif"),
+				Level:     "warning",
+				Title:     fmt.Sprintf("💬 飞书话题 @你 [%s]", tag),
+				Subtitle:  "MeshBot 群话题监听",
+				Body:      tm.Text,
+				CreatedAt: time.Now().UTC(),
+			}
+		}
+		a.notifyUI(notif)
 
 	case protocol.EventPeerUpdate:
 		var peers []protocol.PeerInfo

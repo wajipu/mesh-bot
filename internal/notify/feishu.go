@@ -59,6 +59,7 @@ type BotCallbacks struct {
 	TriggerRecheck  func() int
 	ResolveConflict func(reportID, operator string)
 	ResolveDecision func(reportID, decision, operator string)
+	OnGroupMessage  func(msg protocol.ThreadMessage)
 }
 
 // FeishuClient sends interactive cards and optionally runs a WebSocket long-connection listener.
@@ -245,7 +246,48 @@ func (c *FeishuClient) handleMessage(ctx context.Context, event *larkim.P2Messag
 		Text string `json:"text"`
 	}
 	_ = json.Unmarshal([]byte(*msg.Content), &contentObj)
-	text := strings.ToLower(strings.TrimSpace(contentObj.Text))
+	rawText := strings.TrimSpace(contentObj.Text)
+
+	// Extract real @mention names & replace Feishu @_user_N placeholders with @Name
+	var mentions []string
+	for _, m := range msg.Mentions {
+		if m == nil {
+			continue
+		}
+		name := ""
+		if m.Name != nil {
+			name = strings.TrimSpace(*m.Name)
+		}
+		if name != "" {
+			mentions = append(mentions, name)
+			if m.Key != nil && *m.Key != "" {
+				rawText = strings.ReplaceAll(rawText, *m.Key, "@"+name)
+			}
+		}
+	}
+
+	// Forward group/thread message to Hub listener so all teammates' Kanban cards & @mention alerts update live
+	if cb.OnGroupMessage != nil && rawText != "" {
+		tm := protocol.ThreadMessage{
+			Mentions:  mentions,
+			Text:      rawText,
+			CreatedAt: time.Now().UTC(),
+		}
+		if msg.MessageId != nil {
+			tm.MessageID = *msg.MessageId
+		}
+		if msg.RootId != nil && *msg.RootId != "" {
+			tm.RootID = *msg.RootId
+		} else if msg.ParentId != nil && *msg.ParentId != "" {
+			tm.RootID = *msg.ParentId
+		}
+		if event.Event.Sender != nil && event.Event.Sender.SenderId != nil && event.Event.Sender.SenderId.OpenId != nil {
+			tm.SenderID = *event.Event.Sender.SenderId.OpenId
+		}
+		cb.OnGroupMessage(tm)
+	}
+
+	text := strings.ToLower(rawText)
 
 	switch {
 	case strings.Contains(text, "重检") || strings.Contains(text, "检测") || strings.Contains(text, "check"):
@@ -274,36 +316,20 @@ type IssueStageEvent struct {
 	RepoName     string
 	Branch       string
 	ActorName    string
+	Assignee     string
 	PrevStage    string
 	NewStage     string
 	Summary      string
+	ThreadRootID string // Optional existing Feishu root message_id (om_xxx); if set, replies inside that thread
 }
 
-// SendIssueStageCard pushes a stage-transition card for a Bot-managed Yunxiao issue to the Feishu group.
-func (c *FeishuClient) SendIssueStageCard(ctx context.Context, ev IssueStageEvent) error {
-	template := "blue"
-	emoji := "🔄"
-	switch {
-	case strings.Contains(ev.NewStage, "完成") || strings.Contains(ev.NewStage, "解决"):
-		template = "green"
-		emoji = "✅"
-	case strings.Contains(ev.NewStage, "阻塞"):
-		template = "red"
-		emoji = "🚧"
-	case strings.Contains(ev.NewStage, "取消"):
-		template = "grey"
-		emoji = "⏹️"
-	case strings.Contains(ev.NewStage, "处理中") || strings.Contains(ev.NewStage, "进行中"):
-		template = "blue"
-		emoji = "🚀"
-	}
-
+// SendTaskTopicRoot creates a dedicated top-level Feishu topic card for a task (1 task = 1 thread),
+// returning its root message_id (om_xxx) so all AI Bots and teammates follow up inside the thread.
+func (c *FeishuClient) SendTaskTopicRoot(ctx context.Context, ev IssueStageEvent) (string, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "**任务**：`%s` %s\n", ev.SerialNumber, ev.Subject)
-	if ev.PrevStage != "" && ev.PrevStage != ev.NewStage {
-		fmt.Fprintf(&b, "**阶段流转**：%s  →  **%s**\n", ev.PrevStage, ev.NewStage)
-	} else {
-		fmt.Fprintf(&b, "**当前阶段**：**%s**\n", ev.NewStage)
+	if ev.Assignee != "" {
+		fmt.Fprintf(&b, "**负责人**：%s\n", ev.Assignee)
 	}
 	if ev.RepoName != "" {
 		if ev.Branch != "" {
@@ -312,12 +338,7 @@ func (c *FeishuClient) SendIssueStageCard(ctx context.Context, ev IssueStageEven
 			fmt.Fprintf(&b, "**代码仓**：`%s`\n", ev.RepoName)
 		}
 	}
-	if ev.ActorName != "" {
-		fmt.Fprintf(&b, "**执行 Bot / 负责人**：%s\n", ev.ActorName)
-	}
-	if strings.TrimSpace(ev.Summary) != "" {
-		fmt.Fprintf(&b, "\n**阶段进展**：\n> %s\n", strings.TrimSpace(ev.Summary))
-	}
+	b.WriteString("\n*👇 后续 AI 审查、跨人冲突预警、阻塞确认、MR 进度及相关人员讨论均在本话题内跟进*")
 
 	var actions []any
 	if strings.TrimSpace(ev.WebURL) != "" {
@@ -330,9 +351,117 @@ func (c *FeishuClient) SendIssueStageCard(ctx context.Context, ev IssueStageEven
 			},
 		}
 	}
+	title := fmt.Sprintf("📌 任务话题 · %s", ev.SerialNumber)
+	return c.sendCardReturningID(ctx, title, "indigo", b.String(), actions)
+}
 
+// SendIssueStageCard pushes a stage-transition update to the Feishu group.
+// If ThreadRootID is set, it replies inside that task's thread; otherwise it creates the task topic root
+// first and replies inside it, returning the root message_id so future updates stay in the same thread.
+func (c *FeishuClient) SendIssueStageCard(ctx context.Context, ev IssueStageEvent) (string, error) {
+	emoji := "🔄"
+	switch {
+	case strings.Contains(ev.NewStage, "完成") || strings.Contains(ev.NewStage, "解决"):
+		emoji = "✅"
+	case strings.Contains(ev.NewStage, "阻塞"):
+		emoji = "🚧"
+	case strings.Contains(ev.NewStage, "取消"):
+		emoji = "⏹️"
+	case strings.Contains(ev.NewStage, "处理中") || strings.Contains(ev.NewStage, "进行中"):
+		emoji = "🚀"
+	}
+
+	rootID := strings.TrimSpace(ev.ThreadRootID)
+	if rootID == "" && strings.TrimSpace(ev.SerialNumber) != "" {
+		if id, err := c.SendTaskTopicRoot(ctx, ev); err == nil && id != "" {
+			rootID = id
+		}
+	}
+
+	var b strings.Builder
+	if ev.PrevStage != "" && ev.PrevStage != ev.NewStage {
+		fmt.Fprintf(&b, "%s **阶段流转**：%s → **%s**", emoji, ev.PrevStage, ev.NewStage)
+	} else {
+		fmt.Fprintf(&b, "%s **当前阶段**：**%s**", emoji, ev.NewStage)
+	}
+	if ev.ActorName != "" {
+		fmt.Fprintf(&b, "（%s）", ev.ActorName)
+	}
+	if ev.RepoName != "" {
+		if ev.Branch != "" {
+			fmt.Fprintf(&b, "\n**分支**：`%s @ %s`", ev.RepoName, ev.Branch)
+		} else {
+			fmt.Fprintf(&b, "\n**代码仓**：`%s`", ev.RepoName)
+		}
+	}
+	if strings.TrimSpace(ev.Summary) != "" {
+		fmt.Fprintf(&b, "\n**进展说明**：%s", strings.TrimSpace(ev.Summary))
+	}
+
+	if rootID != "" {
+		if err := c.ReplyInThread(ctx, rootID, b.String()); err == nil {
+			return rootID, nil
+		}
+	}
+
+	// Fallback to standalone card if thread reply is unavailable (e.g. Webhook-only mode)
+	template := "blue"
+	switch emoji {
+	case "✅":
+		template = "green"
+	case "🚧":
+		template = "red"
+	case "⏹️":
+		template = "grey"
+	}
+	var actions []any
+	if strings.TrimSpace(ev.WebURL) != "" {
+		actions = []any{
+			map[string]any{
+				"tag":  "button",
+				"type": "primary",
+				"text": map[string]any{"tag": "plain_text", "content": "打开云效工单"},
+				"url":  ev.WebURL,
+			},
+		}
+	}
 	title := fmt.Sprintf("%s 任务阶段更新 · %s（%s）", emoji, ev.SerialNumber, ev.NewStage)
-	return c.sendCard(ctx, title, template, b.String(), actions)
+	id, err := c.sendCardReturningID(ctx, title, template, fmt.Sprintf("**任务**：`%s` %s\n\n%s", ev.SerialNumber, ev.Subject, b.String()), actions)
+	return id, err
+}
+
+// ReplyInThread posts a concise markdown follow-up inside an existing Feishu topic thread.
+func (c *FeishuClient) ReplyInThread(ctx context.Context, rootMessageID, markdown string) error {
+	rootMessageID = strings.TrimSpace(rootMessageID)
+	if rootMessageID == "" || strings.TrimSpace(markdown) == "" {
+		return fmt.Errorf("缺少话题根消息 ID 或回复内容")
+	}
+	if (c.cfg.UseLarkCLI || !c.IsAppMode()) && resolveLarkCLIBin() != "" {
+		if err := c.replyInThreadViaLarkCLI(ctx, rootMessageID, markdown); err == nil {
+			return nil
+		}
+	}
+	if c.sdkClient != nil {
+		textBody, _ := json.Marshal(map[string]string{"text": markdown})
+		replyInThread := true
+		req := larkim.NewReplyMessageReqBuilder().
+			MessageId(rootMessageID).
+			Body(larkim.NewReplyMessageReqBodyBuilder().
+				MsgType("text").
+				Content(string(textBody)).
+				ReplyInThread(replyInThread).
+				Build()).
+			Build()
+		resp, err := c.sdkClient.Im.Message.Reply(ctx, req)
+		if err != nil {
+			return fmt.Errorf("feishu app thread reply failed: %w", err)
+		}
+		if !resp.Success() {
+			return fmt.Errorf("feishu app thread reply code=%d msg=%s", resp.Code, resp.Msg)
+		}
+		return nil
+	}
+	return fmt.Errorf("当前通道不支持话题回复（请启用 lark-cli 或飞书企业机器人）")
 }
 
 // SendConflictCard pushes a structured interactive card for a cross-peer conflict.
@@ -482,18 +611,23 @@ func (c *FeishuClient) SendTestCard(ctx context.Context, sender string) error {
 }
 
 func (c *FeishuClient) sendCard(ctx context.Context, title, template, markdown string, actions []any) error {
+	_, err := c.sendCardReturningID(ctx, title, template, markdown, actions)
+	return err
+}
+
+func (c *FeishuClient) sendCardReturningID(ctx context.Context, title, template, markdown string, actions []any) (string, error) {
 	chatID := strings.TrimSpace(c.cfg.ChatID)
 	// Prefer local developer's own lark-cli agent when enabled (or when no shared App credentials exist)
 	// so every teammate's Bot speaks in the group with their own recognizable CLI Agent identity!
 	if chatID != "" && (c.cfg.UseLarkCLI || !c.IsAppMode()) && resolveLarkCLIBin() != "" {
-		if err := c.sendCardViaLarkCLI(ctx, chatID, title, template, markdown, actions); err == nil {
-			return nil
+		if id, err := c.sendCardViaLarkCLI(ctx, chatID, title, template, markdown, actions); err == nil {
+			return id, nil
 		}
 	}
 	if c.IsAppMode() {
-		return c.sendCardToChat(ctx, chatID, title, template, markdown, actions)
+		return c.sendCardToChatReturningID(ctx, chatID, title, template, markdown, actions)
 	}
-	return c.sendViaWebhook(ctx, title, template, markdown)
+	return "", c.sendViaWebhook(ctx, title, template, markdown)
 }
 
 func resolveLarkCLIBin() string {
@@ -521,12 +655,11 @@ func resolveLarkCLIBin() string {
 	return ""
 }
 
-func (c *FeishuClient) sendCardViaLarkCLI(ctx context.Context, chatID, title, template, markdown string, actions []any) error {
+func (c *FeishuClient) sendCardViaLarkCLI(ctx context.Context, chatID, title, template, markdown string, actions []any) (string, error) {
 	bin := resolveLarkCLIBin()
 	if bin == "" {
-		return fmt.Errorf("未找到 lark-cli")
+		return "", fmt.Errorf("未找到 lark-cli")
 	}
-	// lark-cli interactive cards should not carry Enterprise-App-only callback buttons unless URL buttons
 	var urlActions []any
 	for _, a := range actions {
 		if m, ok := a.(map[string]any); ok {
@@ -537,7 +670,7 @@ func (c *FeishuClient) sendCardViaLarkCLI(ctx context.Context, chatID, title, te
 	}
 	cardBytes, err := json.Marshal(buildCardMap(title, template, markdown, urlActions))
 	if err != nil {
-		return err
+		return "", err
 	}
 	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -554,18 +687,70 @@ func (c *FeishuClient) sendCardViaLarkCLI(ctx context.Context, chatID, title, te
 	cmd.Env = append(os.Environ(),
 		"PATH="+binDir+":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:"+filepath.Join(home, ".local", "bin")+":"+os.Getenv("PATH"),
 	)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("lark-cli send failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
+	}
+	return extractLarkCLIMessageID(stdout.Bytes()), nil
+}
+
+func (c *FeishuClient) replyInThreadViaLarkCLI(ctx context.Context, rootMessageID, markdown string) error {
+	bin := resolveLarkCLIBin()
+	if bin == "" {
+		return fmt.Errorf("未找到 lark-cli")
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(runCtx, bin,
+		"im", "+messages-reply",
+		"--message-id", rootMessageID,
+		"--reply-in-thread",
+		"--as", "bot",
+		"--markdown", markdown,
+	)
+	home, _ := os.UserHomeDir()
+	binDir := filepath.Dir(bin)
+	cmd.Env = append(os.Environ(),
+		"PATH="+binDir+":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:"+filepath.Join(home, ".local", "bin")+":"+os.Getenv("PATH"),
+	)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("lark-cli send failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
+		return fmt.Errorf("lark-cli thread reply failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
 	}
 	return nil
 }
 
+func extractLarkCLIMessageID(raw []byte) string {
+	var parsed struct {
+		MessageID string `json:"message_id"`
+		Data      struct {
+			MessageID string `json:"message_id"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(raw, &parsed) == nil {
+		if parsed.MessageID != "" {
+			return parsed.MessageID
+		}
+		if parsed.Data.MessageID != "" {
+			return parsed.Data.MessageID
+		}
+	}
+	return ""
+}
+
 func (c *FeishuClient) sendCardToChat(ctx context.Context, chatID, title, template, markdown string, actions []any) error {
+	_, err := c.sendCardToChatReturningID(ctx, chatID, title, template, markdown, actions)
+	return err
+}
+
+func (c *FeishuClient) sendCardToChatReturningID(ctx context.Context, chatID, title, template, markdown string, actions []any) (string, error) {
 	cardBytes, err := json.Marshal(buildCardMap(title, template, markdown, actions))
 	if err != nil {
-		return err
+		return "", err
 	}
 	req := larkim.NewCreateMessageReqBuilder().
 		ReceiveIdType("chat_id").
@@ -578,12 +763,15 @@ func (c *FeishuClient) sendCardToChat(ctx context.Context, chatID, title, templa
 
 	resp, err := c.sdkClient.Im.Message.Create(ctx, req)
 	if err != nil {
-		return fmt.Errorf("feishu app send failed: %w", err)
+		return "", fmt.Errorf("feishu app send failed: %w", err)
 	}
 	if !resp.Success() {
-		return fmt.Errorf("feishu app error code=%d msg=%s", resp.Code, resp.Msg)
+		return "", fmt.Errorf("feishu app error code=%d msg=%s", resp.Code, resp.Msg)
 	}
-	return nil
+	if resp.Data != nil && resp.Data.MessageId != nil {
+		return *resp.Data.MessageId, nil
+	}
+	return "", nil
 }
 
 func (c *FeishuClient) sendViaWebhook(ctx context.Context, title, template, markdown string) error {

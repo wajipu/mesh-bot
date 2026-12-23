@@ -657,8 +657,9 @@ type taskCard struct {
 	repoName    string
 	branch      string
 	members     []string
-	commits     []protocol.CommitSummary
-	replies     []botReply
+	commits        []protocol.CommitSummary
+	replies        []botReply
+	threadMessages []protocol.ThreadMessage
 }
 
 func (u *appUI) syncIdentityAndIssues() {
@@ -979,6 +980,16 @@ func (u *appUI) renderKanbanTab(c *ui.Context, th *ui.Theme, st protocol.HubStat
 		})
 	}
 
+	// 4b. Attach live Feishu thread messages to their matching task cards
+	for _, tm := range st.ThreadMessages {
+		if tm.IssueKey == "" {
+			continue
+		}
+		if tc, ok := taskMap["issue:"+tm.IssueKey]; ok {
+			tc.threadMessages = append(tc.threadMessages, tm)
+		}
+	}
+
 	// 5. Strict global project/stage code filter + deduplicate self-alias avatars + mark superseded replies,
 	//    then partition task cards into 3 Kanban columns using ONLY each Bot's latest verdict.
 	activeStage := strings.TrimSpace(u.ag.StageFilter())
@@ -1164,9 +1175,28 @@ func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, do
 						}
 						ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
 							if card.issueKey != "" {
-								prompt := buildAgentTaskPrompt(card)
 								iKey := card.issueKey
-								if ui.Button(c, "复制给Agent").Clicked() {
+								if u.ag.IssueThreadID(iKey) != "" {
+									u.pill(c, "💬 话题中", th.Success, th.Dark)
+								} else {
+									subj := card.issueTitle
+									iURL := card.issueURL
+									assignee := ""
+									if len(card.members) > 0 {
+										assignee = card.members[0]
+									}
+									if ui.Button(c, "建话题").Clicked() {
+										go func() {
+											if _, err := u.ag.CreateTaskTopic(u.ctx, iKey, subj, iURL, assignee); err != nil {
+												u.showToast("建话题失败: " + err.Error())
+											} else {
+												u.showToast("已在飞书群创建 " + iKey + " 话题")
+											}
+										}()
+									}
+								}
+								prompt := buildAgentTaskPrompt(card)
+								if ui.Button(c, "复制").Clicked() {
 									mygo.Clipboard.WriteText(prompt)
 									u.showToast("已复制 " + iKey + " 开发指令，可直接发给 Agent")
 								}
@@ -1366,6 +1396,22 @@ func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, do
 					})
 				} else {
 					ui.Text(c, "等待首次提交或点击「重检」生成 Bot 回复").FontSize(9.5).TextColor(th.TextMuted)
+				}
+				// ── 5. 飞书话题实时跟进 ──
+				if len(card.threadMessages) > 0 {
+					ui.Column(c).FillWidth().Padding(5, 7).Radius(6).Background(subtleBg).Gap(3).Children(func() {
+						ui.Text(c, fmt.Sprintf("💬 飞书话题跟进 (%d)", len(card.threadMessages))).FontSize(9.5).Bold().TextColor(th.Accent)
+						maxT := 2
+						if expanded {
+							maxT = 6
+						}
+						if len(card.threadMessages) < maxT {
+							maxT = len(card.threadMessages)
+						}
+						for _, tm := range card.threadMessages[:maxT] {
+							ui.Text(c, "• "+truncateHead(tm.Text, 40)).FontSize(9.5).TextColor(th.Text)
+						}
+					})
 				}
 			})
 		}

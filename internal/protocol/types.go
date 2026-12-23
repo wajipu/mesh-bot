@@ -167,14 +167,29 @@ const (
 	EventConflictReport    HubEventType = "conflict_report"
 	EventRecheckRequest    HubEventType = "recheck_request"
 	EventTeamSettings      HubEventType = "team_settings"
+	EventThreadMessage     HubEventType = "thread_message"
 	EventNotification      HubEventType = "notification"
 )
 
+// ThreadMessage represents a live Feishu group/thread message captured by the Hub listener,
+// linked to a Yunxiao task card and carrying resolved @mentions.
+type ThreadMessage struct {
+	MessageID  string    `json:"message_id"`
+	RootID     string    `json:"root_id,omitempty"`
+	IssueKey   string    `json:"issue_key,omitempty"`
+	SenderID   string    `json:"sender_id,omitempty"`
+	SenderName string    `json:"sender_name,omitempty"`
+	Mentions   []string  `json:"mentions,omitempty"`
+	Text       string    `json:"text"`
+	CreatedAt  time.Time `json:"created_at"`
+}
+
 // TeamSettings holds non-secret shared team settings pushed by the Hub to all connected peers
-// (e.g. active project stage filter "[汇付]" and Feishu group chat_id for per-dev lark-cli).
+// (e.g. active project stage filter "[汇付]", Feishu group chat_id, and task -> Feishu thread root_message_id).
 type TeamSettings struct {
-	StageFilter  string `json:"stage_filter,omitempty"`
-	FeishuChatID string `json:"feishu_chat_id,omitempty"`
+	StageFilter  string            `json:"stage_filter,omitempty"`
+	FeishuChatID string            `json:"feishu_chat_id,omitempty"`
+	IssueThreads map[string]string `json:"issue_threads,omitempty"` // serialNumber (e.g. UVUN-1901) -> Feishu root message_id (om_xxx)
 }
 
 // HubEvent is the envelope streamed over SSE.
@@ -191,10 +206,11 @@ type HubState struct {
 	Paused       bool             `json:"paused"`
 	TeamSettings *TeamSettings    `json:"team_settings,omitempty"`
 	SelfPeer     *PeerInfo        `json:"self_peer,omitempty"`
-	Peers        []PeerInfo       `json:"peers"`
-	Reviews      []ReviewReport   `json:"reviews"`
-	Conflicts    []ConflictReport `json:"conflicts"`
-	Logs         []string         `json:"logs,omitempty"`
+	Peers          []PeerInfo       `json:"peers"`
+	Reviews        []ReviewReport   `json:"reviews"`
+	Conflicts      []ConflictReport `json:"conflicts"`
+	ThreadMessages []ThreadMessage  `json:"thread_messages,omitempty"`
+	Logs           []string         `json:"logs,omitempty"`
 	UpdatedAt    time.Time        `json:"updated_at"`
 }
 
