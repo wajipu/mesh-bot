@@ -192,6 +192,13 @@ func runApp(args []string) {
 	fs := flag.NewFlagSet("app", flag.ExitOnError)
 	cfg, cfgPath, repoPath := loadAndApplyFlags(fs, args)
 
+	if lockFile, ok := acquireSingleInstanceLock(filepath.Dir(cfgPath)); !ok {
+		log.Print("MeshBot.app 已在运行中，跳过重复启动")
+		return
+	} else {
+		defer lockFile.Close()
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -484,4 +491,23 @@ func runStatus(args []string) {
 	for _, r := range st.Reviews {
 		fmt.Printf("  [%s] %s (%s @ %s): %s\n", r.Status, r.DisplayName, r.RepoName, r.Branch, r.Summary)
 	}
+}
+
+func acquireSingleInstanceLock(dir string) (*os.File, bool) {
+	if dir == "" {
+		dir = filepath.Dir(config.DefaultPath())
+	}
+	_ = os.MkdirAll(dir, 0o755)
+	f, err := os.OpenFile(filepath.Join(dir, "app.lock"), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, true
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, false
+	}
+	_ = f.Truncate(0)
+	_, _ = f.Seek(0, 0)
+	_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+	return f, true
 }

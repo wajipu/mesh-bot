@@ -234,7 +234,9 @@ func applyFromGit(ctx context.Context, repoDir string) error {
 	}
 
 	appBundle := filepath.Join(repoDir, "dist", "MeshBot.app")
-	relaunch := exec.Command("sh", "-c", fmt.Sprintf("sleep 1.2 && open -n %q", appBundle))
+	pid := os.Getpid()
+	script := fmt.Sprintf("for i in $(seq 1 25); do kill -0 %d 2>/dev/null || break; sleep 0.2; done; open %q", pid, appBundle)
+	relaunch := exec.Command("sh", "-c", script)
 	if err := relaunch.Start(); err != nil {
 		return fmt.Errorf("拉起新版失败: %w", err)
 	}
@@ -310,9 +312,10 @@ func applyFromRelease(ctx context.Context) error {
 	}
 	_, _ = runCmd(dlCtx, "", "xattr", "-dr", "com.apple.quarantine", newApp)
 
-	// Detached swap & relaunch after current process exits
-	script := fmt.Sprintf("sleep 1.2 && rm -rf %q && mv %q %q && rm -rf %q && open -n %q",
-		appBundle, newApp, appBundle, tmpDir, appBundle)
+	// Detached swap & relaunch after current process exits cleanly (no -n duplicate instance)
+	pid := os.Getpid()
+	script := fmt.Sprintf("for i in $(seq 1 25); do kill -0 %d 2>/dev/null || break; sleep 0.2; done; rm -rf %q && mv %q %q && rm -rf %q && open %q",
+		pid, appBundle, newApp, appBundle, tmpDir, appBundle)
 	relaunch := exec.Command("sh", "-c", script)
 	if err := relaunch.Start(); err != nil {
 		return fmt.Errorf("拉起新版失败: %w", err)
