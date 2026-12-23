@@ -352,7 +352,16 @@ func (c *FeishuClient) SendTaskTopicRoot(ctx context.Context, ev IssueStageEvent
 		}
 	}
 	title := fmt.Sprintf("📌 任务话题 · %s", ev.SerialNumber)
-	return c.sendCardReturningID(ctx, title, "indigo", b.String(), actions)
+	rootID, err := c.sendCardReturningID(ctx, title, "indigo", b.String(), actions)
+	if err != nil {
+		return "", err
+	}
+	// Immediately post a 1-line thread starter so Feishu renders it as an active Topic Thread right away
+	if rootID != "" {
+		starter := fmt.Sprintf("💬 已为 `%s` 开启任务话题，AI 审查、阻塞同步、MR 进度及相关人员讨论请直接在此回复。", ev.SerialNumber)
+		_ = c.ReplyInThread(ctx, rootID, starter)
+	}
+	return rootID, nil
 }
 
 // SendIssueStageCard pushes a stage-transition update to the Feishu group.

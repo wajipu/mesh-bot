@@ -1185,12 +1185,12 @@ func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, do
 									if len(card.members) > 0 {
 										assignee = card.members[0]
 									}
-									if ui.Button(c, "建话题").Clicked() {
+									if ui.Button(c, "新建话题").Clicked() {
 										go func() {
 											if _, err := u.ag.CreateTaskTopic(u.ctx, iKey, subj, iURL, assignee); err != nil {
-												u.showToast("建话题失败: " + err.Error())
+												u.showToast("新建话题失败: " + err.Error())
 											} else {
-												u.showToast("已在飞书群创建 " + iKey + " 话题")
+												u.showToast("已在飞书群新建 " + iKey + " 任务话题")
 											}
 										}()
 									}
