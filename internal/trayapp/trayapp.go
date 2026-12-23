@@ -1049,23 +1049,26 @@ func (u *appUI) renderKanbanTab(c *ui.Context, th *ui.Theme, st protocol.HubStat
 				hasPass = true
 			}
 		}
+		stLower := strings.ToLower(tc.issueStatus)
+		isYXDone := strings.Contains(tc.issueStatus, "完成") || strings.Contains(tc.issueStatus, "解决") || strings.Contains(tc.issueStatus, "关闭") || strings.Contains(stLower, "done")
+		isYXDoing := strings.Contains(tc.issueStatus, "处理中") || strings.Contains(tc.issueStatus, "进行中") || strings.Contains(tc.issueStatus, "开发中") || strings.Contains(stLower, "progress")
+		isYXBlocked := isBlockedStatus(tc.issueStatus)
+
 		switch {
 		case hasRunning:
+			doingCards = append(doingCards, tc)
+		case isYXBlocked:
+			todoCards = append(todoCards, tc)
+		case isYXDone:
+			doneCards = append(doneCards, tc)
+		case isYXDoing:
 			doingCards = append(doingCards, tc)
 		case hasIssue:
 			todoCards = append(todoCards, tc)
 		case hasPass:
 			doneCards = append(doneCards, tc)
 		default:
-			stLower := strings.ToLower(tc.issueStatus)
-			switch {
-			case strings.Contains(tc.issueStatus, "完成") || strings.Contains(tc.issueStatus, "解决") || strings.Contains(tc.issueStatus, "关闭") || strings.Contains(stLower, "done"):
-				doneCards = append(doneCards, tc)
-			case strings.Contains(tc.issueStatus, "处理中") || strings.Contains(tc.issueStatus, "进行中") || strings.Contains(tc.issueStatus, "开发中") || strings.Contains(stLower, "progress"):
-				doingCards = append(doingCards, tc)
-			default:
-				todoCards = append(todoCards, tc)
-			}
+			todoCards = append(todoCards, tc)
 		}
 	}
 
@@ -1147,7 +1150,7 @@ func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, do
 			maxCards = len(cards)
 		}
 		ui.Scroll(c).Grow(1).FillWidth().Children(func() {
-			ui.Column(c).FillWidth().Gap(8).Children(func() {
+			ui.Column(c).FillWidth().Padding(0, 8, 0, 0).Gap(8).Children(func() {
 				for _, tc := range cards[:maxCards] {
 			card := tc
 			blocked := isBlockedStatus(card.issueStatus)
@@ -1160,76 +1163,72 @@ func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, do
 				thisBg.A = 18
 			}
 			ui.Column(c).FillWidth().Padding(9, 10).Radius(9).Background(thisBg).Border(1, thisBorder).Gap(7).Children(func() {
-				// ── 1. 任务头 (云效工单 / 分支任务，清爽双行布局，不挤压变形) ──
-				ui.Column(c).FillWidth().Gap(4).Children(func() {
+				// ── 1. 任务头 (Row1: 编号+状态; Row2: 操作按钮，绝不被滚动条遮挡) ──
+				ui.Column(c).FillWidth().Gap(5).Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(4).Children(func() {
-						if card.issueKey != "" {
-							iURL := card.issueURL
-							iKey := card.issueKey
-							box := ui.Box(c).Padding(2, 7).Radius(5).Background(ui.RGBA(175, 82, 222, 0.22)).Children(func() {
-								ui.Text(c, iKey).FontSize(10).Bold().TextColor(ui.Hex("#AF52DE"))
-							})
-							if box.Clicked() && iURL != "" {
-								_ = mygo.Shell.OpenExternal(iURL)
-							}
-						}
-						ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+						ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
 							if card.issueKey != "" {
+								iURL := card.issueURL
 								iKey := card.issueKey
-								if u.ag.IssueThreadID(iKey) != "" {
-									u.pill(c, "💬 话题中", th.Success, th.Dark)
-								} else {
-									subj := card.issueTitle
-									iURL := card.issueURL
-									assignee := ""
-									if len(card.members) > 0 {
-										assignee = card.members[0]
-									}
-									if ui.Button(c, "新建话题").Clicked() {
-										go func() {
-											if _, err := u.ag.CreateTaskTopic(u.ctx, iKey, subj, iURL, assignee); err != nil {
-												u.showToast("新建话题失败: " + err.Error())
-											} else {
-												u.showToast("已在飞书群新建 " + iKey + " 任务话题")
-											}
-										}()
-									}
-								}
-								prompt := buildAgentTaskPrompt(card)
-								if ui.Button(c, "复制").Clicked() {
-									mygo.Clipboard.WriteText(prompt)
-									u.showToast("已复制 " + iKey + " 开发指令，可直接发给 Agent")
+								box := ui.Box(c).Padding(2, 7).Radius(5).Background(ui.RGBA(175, 82, 222, 0.22)).Children(func() {
+									ui.Text(c, iKey).FontSize(10).Bold().TextColor(ui.Hex("#AF52DE"))
+								})
+								if box.Clicked() && iURL != "" {
+									_ = mygo.Shell.OpenExternal(iURL)
 								}
 							}
-							if card.isLinked && card.issueKey != "" {
-								iKey := card.issueKey
-								if ui.Button(c, "×").Clicked() {
-									if err := u.ag.UnlinkIssueFromRepo(iKey); err != nil {
-										u.showToast(err.Error())
-									} else {
-										u.showToast("已取消关联 " + iKey)
-									}
+							if blocked {
+								u.pill(c, "🚧 已阻塞", th.Danger, th.Dark)
+							} else if card.issueStatus != "" {
+								stColor := th.TextMuted
+								if strings.Contains(card.issueStatus, "处理中") || strings.Contains(card.issueStatus, "进行中") {
+									stColor = th.Accent
+								} else if strings.Contains(card.issueStatus, "完成") || strings.Contains(card.issueStatus, "解决") {
+									stColor = th.Success
 								}
+								u.pill(c, card.issueStatus, stColor, th.Dark)
 							}
 						})
+						if card.isLinked && card.issueKey != "" {
+							iKey := card.issueKey
+							if ui.Button(c, "×").Clicked() {
+								if err := u.ag.UnlinkIssueFromRepo(iKey); err != nil {
+									u.showToast(err.Error())
+								} else {
+									u.showToast("已取消关联 " + iKey)
+								}
+							}
+						}
 					})
 
-					if blocked {
-						ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-							u.pill(c, "🚧 已阻塞", th.Danger, th.Dark)
-							if card.issueType != "" {
-								ui.Text(c, card.issueType).FontSize(10).TextColor(th.TextMuted)
+					if card.issueKey != "" {
+						iKey := card.issueKey
+						ui.Row(c).FillWidth().Gap(5).AlignItems(ui.Center).Children(func() {
+							if u.ag.IssueThreadID(iKey) != "" {
+								u.pill(c, "💬 话题中", th.Success, th.Dark)
+							} else {
+								subj := card.issueTitle
+								iURL := card.issueURL
+								assignee := ""
+								if len(card.members) > 0 {
+									assignee = card.members[0]
+								}
+								if ui.Button(c, "新建话题").Clicked() {
+									go func() {
+										if _, err := u.ag.CreateTaskTopic(u.ctx, iKey, subj, iURL, assignee); err != nil {
+											u.showToast("新建话题失败: " + err.Error())
+										} else {
+											u.showToast("已在飞书群新建 " + iKey + " 任务话题")
+										}
+									}()
+								}
+							}
+							prompt := buildAgentTaskPrompt(card)
+							if ui.Button(c, "复制给Agent").Clicked() {
+								mygo.Clipboard.WriteText(prompt)
+								u.showToast("已复制 " + iKey + " 开发指令，可直接发给 Agent")
 							}
 						})
-					} else if card.issueType != "" || card.issueStatus != "" {
-						var metaParts []string
-						if card.issueType != "" {
-							metaParts = append(metaParts, card.issueType)
-						}
-						if card.issueStatus != "" {
-							metaParts = append(metaParts, card.issueStatus)
-						}
-						ui.Text(c, strings.Join(metaParts, " · ")).FontSize(10).TextColor(th.TextMuted)
 					}
 
 					taskTitle := card.issueTitle
