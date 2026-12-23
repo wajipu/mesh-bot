@@ -619,14 +619,13 @@ func (u *appUI) renderSettingsTab(c *ui.Context, th *ui.Theme, cfg config.Config
 			}
 		})
 		ui.Row(c).FillWidth().Gap(8).Children(func() {
-			if ui.Button(c, "复用 koklam AI 参数").Grow(1).Clicked() {
-				go func() {
-					if _, err := u.ag.ImportFromKoklam(u.ctx, false); err != nil {
-						u.showToast("读取失败: " + err.Error())
-					} else {
-						u.showToast("已同步 koklam AI 参数")
-					}
-				}()
+			if ui.Button(c, "复制 Hub 地址").Grow(1).Clicked() {
+				addr := cfg.HubURL
+				if cfg.EmbedHub {
+					addr = "http://" + guessLANAddress(cfg.HubListenAddr)
+				}
+				mygo.Clipboard.WriteText(addr)
+				u.showToast("已复制 Hub 地址")
 			}
 			if ui.Button(c, "打开 config.json").Grow(1).Clicked() {
 				_ = mygo.Shell.OpenPath(u.ag.ConfigPath())
