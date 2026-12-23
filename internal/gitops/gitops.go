@@ -30,6 +30,7 @@ type RepoState struct {
 	CommitMessage string
 	IsDirty       bool
 	ChangedFiles  []string
+	RecentCommits []protocol.CommitSummary
 	Diff          string
 	Fingerprint   string
 }
@@ -172,6 +173,28 @@ func InspectRepo(ctx context.Context, repoPath string, overrideRepoID, overrideN
 		diff = diff[:maxDiffBytes] + "\n... [diff truncated at 200KB]\n"
 	}
 
+	var recentCommits []protocol.CommitSummary
+	if logOut, lerr := runGit(ctx, absPath, "log", "-n", "5", "--pretty=format:%h%x1f%an%x1f%s%x1f%cd", "--date=format:%m-%d %H:%M"); lerr == nil {
+		for _, line := range strings.Split(strings.TrimSpace(logOut), "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			parts := strings.Split(line, "\x1f")
+			if len(parts) >= 3 {
+				ts := ""
+				if len(parts) >= 4 {
+					ts = strings.TrimSpace(parts[3])
+				}
+				recentCommits = append(recentCommits, protocol.CommitSummary{
+					ShortSHA:  strings.TrimSpace(parts[0]),
+					Author:    strings.TrimSpace(parts[1]),
+					Message:   strings.TrimSpace(parts[2]),
+					Timestamp: ts,
+				})
+			}
+		}
+	}
+
 	sum := sha256.Sum256([]byte(branch + "\n" + headCommit + "\n" + diff))
 	fp := hex.EncodeToString(sum[:8])
 
@@ -185,6 +208,7 @@ func InspectRepo(ctx context.Context, repoPath string, overrideRepoID, overrideN
 		CommitMessage: commitMsg,
 		IsDirty:       isDirty,
 		ChangedFiles:  changedFiles,
+		RecentCommits: recentCommits,
 		Diff:          diff,
 		Fingerprint:   fp,
 	}, nil

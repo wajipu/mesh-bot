@@ -24,6 +24,9 @@ type RepoConfig struct {
 	LinkedIssueKey       string   `json:"linked_issue_key,omitempty"`
 	LinkedIssueSubject   string   `json:"linked_issue_subject,omitempty"`
 	LinkedIssueURL       string   `json:"linked_issue_url,omitempty"`
+	LinkedIssueAssignee  string   `json:"linked_issue_assignee,omitempty"`
+	LinkedIssueStatus    string   `json:"linked_issue_status,omitempty"`
+	LinkedIssueType      string   `json:"linked_issue_type,omitempty"`
 	Enabled              *bool    `json:"enabled,omitempty"` // nil means true
 	AutoSelfReview       *bool    `json:"auto_self_review,omitempty"`
 	AutoGuardCheck       *bool    `json:"auto_guard_check,omitempty"`

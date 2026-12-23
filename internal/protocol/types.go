@@ -2,16 +2,25 @@ package protocol
 
 import "time"
 
+// CommitSummary is a lightweight recent git commit entry shown on task cards.
+type CommitSummary struct {
+	ShortSHA  string `json:"short_sha"`
+	Author    string `json:"author"`
+	Message   string `json:"message"`
+	Timestamp string `json:"timestamp,omitempty"`
+}
+
 // RepoSummary describes a peer's current working state in a repository.
 type RepoSummary struct {
-	RepoID       string    `json:"repo_id"`
-	RepoName     string    `json:"repo_name"`
-	Branch       string    `json:"branch"`
-	HeadCommit   string    `json:"head_commit"`
-	BaseCommit   string    `json:"base_commit"`
-	IsDirty      bool      `json:"is_dirty"`
-	ChangedFiles []string  `json:"changed_files,omitempty"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	RepoID        string          `json:"repo_id"`
+	RepoName      string          `json:"repo_name"`
+	Branch        string          `json:"branch"`
+	HeadCommit    string          `json:"head_commit"`
+	BaseCommit    string          `json:"base_commit"`
+	IsDirty       bool            `json:"is_dirty"`
+	ChangedFiles  []string        `json:"changed_files,omitempty"`
+	RecentCommits []CommitSummary `json:"recent_commits,omitempty"`
+	UpdatedAt     time.Time       `json:"updated_at"`
 }
 
 // PeerInfo represents an online or recently seen colleague node.
@@ -36,10 +45,11 @@ type ChangeSnapshot struct {
 	BaseCommit    string    `json:"base_commit"`
 	HeadCommit    string    `json:"head_commit"`
 	IsWIP         bool      `json:"is_wip"`
-	CommitMessage string    `json:"commit_message"`
-	AgentSession  string    `json:"agent_session,omitempty"` // e.g. agy:<id>, claude:<id>, codex:<id>
-	ChangedFiles  []string  `json:"changed_files"`
-	Diff          string    `json:"diff"`
+	CommitMessage string          `json:"commit_message"`
+	AgentSession  string          `json:"agent_session,omitempty"` // e.g. agy:<id>, claude:<id>, codex:<id>
+	ChangedFiles  []string        `json:"changed_files"`
+	RecentCommits []CommitSummary `json:"recent_commits,omitempty"`
+	Diff          string          `json:"diff"`
 	Fingerprint   string    `json:"fingerprint"`
 	CreatedAt     time.Time `json:"created_at"`
 }
@@ -73,22 +83,24 @@ type LinkedIssue struct {
 	WebURL       string `json:"web_url,omitempty"`
 	Status       string `json:"status,omitempty"`
 	Type         string `json:"type,omitempty"`
+	Assignee     string `json:"assignee,omitempty"`
 }
 
 // ReviewReport is produced by the committer's own Bot (self-review).
 type ReviewReport struct {
-	ReportID     string       `json:"report_id"`
-	SnapshotID   string       `json:"snapshot_id"`
-	PeerID       string       `json:"peer_id"`
-	DisplayName  string       `json:"display_name"`
-	RepoID       string       `json:"repo_id"`
-	RepoName     string       `json:"repo_name"`
-	Branch       string       `json:"branch"`
-	HeadCommit   string       `json:"head_commit"`
-	IsWIP        bool         `json:"is_wip"`
-	AgentSession string       `json:"agent_session,omitempty"`
-	LinkedIssue  *LinkedIssue `json:"linked_issue,omitempty"`
-	Status       ReviewStatus `json:"status"`
+	ReportID      string          `json:"report_id"`
+	SnapshotID    string          `json:"snapshot_id"`
+	PeerID        string          `json:"peer_id"`
+	DisplayName   string          `json:"display_name"`
+	RepoID        string          `json:"repo_id"`
+	RepoName      string          `json:"repo_name"`
+	Branch        string          `json:"branch"`
+	HeadCommit    string          `json:"head_commit"`
+	IsWIP         bool            `json:"is_wip"`
+	AgentSession  string          `json:"agent_session,omitempty"`
+	LinkedIssue   *LinkedIssue    `json:"linked_issue,omitempty"`
+	RecentCommits []CommitSummary `json:"recent_commits,omitempty"`
+	Status        ReviewStatus    `json:"status"`
 	Stage        string       `json:"stage,omitempty"`
 	LiveLines    []string     `json:"live_lines,omitempty"`
 	Summary      string       `json:"summary"`

@@ -529,7 +529,7 @@ func (u *appUI) render(c *ui.Context) {
 			ui.Column(c).FillWidth().Padding(12, 16, 14, 16).Gap(12).Children(func() {
 				switch u.activeTab {
 				case 0:
-					u.renderKanbanTab(c, th, st, conflicts, cardBg, cardBorder, subtleBg)
+					u.renderKanbanTab(c, th, st, cfg, conflicts, cardBg, cardBorder, subtleBg)
 				case 1:
 					u.renderProjectsTab(c, th, st, cfg, cardBg, cardBorder, subtleBg)
 				case 2:
@@ -585,128 +585,272 @@ func (u *appUI) render(c *ui.Context) {
 	})
 }
 
-type kanbanCard struct {
-	reportID    string
-	canAutoFix  bool
-	issueKey    string
-	issueURL    string
-	labelColor  ui.Color
-	labelText   string
-	title       string
-	branch      string
-	summary     string
-	meta        string
-	liveLines   []string
-	members     []string
-	fixPrompt   string
+type botReply struct {
+	botOwner   string
+	botTag     string // e.g. "codex" or "护盘"
+	badgeText  string
+	badgeColor ui.Color
+	summary    string
+	meta       string
+	liveLines  []string
+	reportID   string
+	canAutoFix bool
+	fixPrompt  string
+	isRunning  bool
+	isIssue    bool
+	isPass     bool
 }
 
-func (u *appUI) renderKanbanTab(c *ui.Context, th *ui.Theme, st protocol.HubState, conflicts []protocol.ConflictReport, cardBg, cardBorder, subtleBg ui.Color) {
-	var todoCards, doingCards, doneCards []kanbanCard
+type taskCard struct {
+	key         string
+	issueKey    string
+	issueTitle  string
+	issueURL    string
+	issueType   string
+	issueStatus string
+	repoID      string
+	repoName    string
+	branch      string
+	members     []string
+	commits     []protocol.CommitSummary
+	replies     []botReply
+}
 
-	for _, cp := range conflicts {
-		members := []string{cp.SourceName, cp.TargetName}
-		meta := ""
-		if cp.DurationMs > 0 {
-			meta = fmt.Sprintf("%.1fs", float64(cp.DurationMs)/1000)
+func appendUniqueMember(list []string, name string) []string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return list
+	}
+	for _, existing := range list {
+		if existing == name {
+			return list
 		}
-		switch cp.Status {
-		case protocol.ConflictRunning:
-			elapsed := int(time.Since(cp.CreatedAt).Seconds())
-			if elapsed < 0 {
-				elapsed = 0
+	}
+	return append(list, name)
+}
+
+func (u *appUI) renderKanbanTab(c *ui.Context, th *ui.Theme, st protocol.HubState, cfg config.Config, conflicts []protocol.ConflictReport, cardBg, cardBorder, subtleBg ui.Color) {
+	taskMap := make(map[string]*taskCard)
+	var taskOrder []string
+
+	getOrCreate := func(key string) *taskCard {
+		if tc, ok := taskMap[key]; ok {
+			return tc
+		}
+		tc := &taskCard{key: key}
+		taskMap[key] = tc
+		taskOrder = append(taskOrder, key)
+		return tc
+	}
+
+	// Lookup configured repo -> linked Yunxiao issue
+	repoToCfg := make(map[string]config.RepoConfig)
+	for _, r := range cfg.Repos {
+		if r.RepoID != "" {
+			repoToCfg[r.RepoID] = r
+		}
+		if r.Name != "" {
+			repoToCfg["name:"+r.Name] = r
+		}
+	}
+	findRepoCfg := func(repoID, repoName string) (config.RepoConfig, bool) {
+		if rc, ok := repoToCfg[repoID]; ok {
+			return rc, true
+		}
+		if rc, ok := repoToCfg["name:"+repoName]; ok {
+			return rc, true
+		}
+		return config.RepoConfig{}, false
+	}
+
+	// 1. Seed task cards from watched repos that have a linked Yunxiao issue (so newly linked issues appear immediately)
+	for _, rc := range cfg.Repos {
+		if !rc.IsEnabled() || rc.LinkedIssueKey == "" {
+			continue
+		}
+		tc := getOrCreate("issue:" + rc.LinkedIssueKey)
+		tc.issueKey = rc.LinkedIssueKey
+		tc.issueTitle = rc.LinkedIssueSubject
+		tc.issueURL = rc.LinkedIssueURL
+		tc.issueType = rc.LinkedIssueType
+		tc.issueStatus = rc.LinkedIssueStatus
+		tc.repoID = rc.RepoID
+		tc.repoName = rc.Name
+		tc.members = appendUniqueMember(tc.members, rc.LinkedIssueAssignee)
+	}
+
+	// 2. Attach participating peers & recent commits from live Hub peer state
+	for _, p := range st.Peers {
+		for _, pr := range p.Repos {
+			if rc, ok := findRepoCfg(pr.RepoID, pr.RepoName); ok && rc.LinkedIssueKey != "" {
+				tc := getOrCreate("issue:" + rc.LinkedIssueKey)
+				if tc.branch == "" {
+					tc.branch = pr.Branch
+				}
+				tc.members = appendUniqueMember(tc.members, p.DisplayName)
+				if len(tc.commits) == 0 && len(pr.RecentCommits) > 0 {
+					tc.commits = pr.RecentCommits
+				}
 			}
-			doingCards = append(doingCards, kanbanCard{
-				labelColor: th.Accent,
-				labelText:  "护盘检测",
-				title:      cp.RepoName,
-				branch:     cp.SourceBranch + " ↔ " + cp.TargetBranch,
-				summary:    emptyOr(cp.Stage, cp.Summary),
-				meta:       fmt.Sprintf("%ds", elapsed),
-				liveLines:  cp.LiveLines,
-				members:    members,
-			})
-		case protocol.ConflictText, protocol.ConflictSemantic, protocol.ConflictBoth:
-			lbl, col := conflictStyle(th, cp.Status)
-			todoCards = append(todoCards, kanbanCard{
-				labelColor: col,
-				labelText:  lbl,
-				title:      cp.RepoName,
-				branch:     cp.SourceBranch + " ↔ " + cp.TargetBranch,
-				summary:    cp.Summary,
-				meta:       meta,
-				members:    members,
-				fixPrompt:  cp.FixPrompt,
-			})
-		case protocol.ConflictClean:
-			doneCards = append(doneCards, kanbanCard{
-				labelColor: th.Success,
-				labelText:  "无冲突",
-				title:      cp.RepoName,
-				branch:     cp.SourceBranch + " ↔ " + cp.TargetBranch,
-				summary:    cp.Summary,
-				meta:       meta,
-				members:    members,
-			})
 		}
 	}
 
+	// 3. Group all Bot self-review replies under their Task card
 	for _, r := range st.Reviews {
-		meta := r.Provider
-		if r.DurationMs > 0 {
-			meta += fmt.Sprintf(" · %.1fs", float64(r.DurationMs)/1000)
+		var key string
+		var rc config.RepoConfig
+		var hasCfg bool
+		rc, hasCfg = findRepoCfg(r.RepoID, r.RepoName)
+
+		if r.LinkedIssue != nil && r.LinkedIssue.SerialNumber != "" {
+			key = "issue:" + r.LinkedIssue.SerialNumber
+		} else if hasCfg && rc.LinkedIssueKey != "" {
+			key = "issue:" + rc.LinkedIssueKey
+		} else {
+			key = "repo:" + emptyOr(r.RepoID, r.RepoName) + ":" + r.Branch
 		}
-		issueKey, issueURL := "", ""
+
+		tc := getOrCreate(key)
+		if tc.repoID == "" {
+			tc.repoID = r.RepoID
+		}
+		if tc.repoName == "" {
+			tc.repoName = r.RepoName
+		}
+		if tc.branch == "" {
+			tc.branch = r.Branch
+		}
 		if r.LinkedIssue != nil {
-			issueKey = r.LinkedIssue.SerialNumber
-			issueURL = r.LinkedIssue.WebURL
+			if tc.issueKey == "" {
+				tc.issueKey = r.LinkedIssue.SerialNumber
+			}
+			if tc.issueTitle == "" {
+				tc.issueTitle = r.LinkedIssue.Subject
+			}
+			if tc.issueURL == "" {
+				tc.issueURL = r.LinkedIssue.WebURL
+			}
+			if tc.issueType == "" {
+				tc.issueType = r.LinkedIssue.Type
+			}
+			if tc.issueStatus == "" {
+				tc.issueStatus = r.LinkedIssue.Status
+			}
+			tc.members = appendUniqueMember(tc.members, r.LinkedIssue.Assignee)
 		}
-		switch r.Status {
-		case protocol.ReviewRunning:
+		tc.members = appendUniqueMember(tc.members, r.DisplayName)
+		if len(tc.commits) == 0 && len(r.RecentCommits) > 0 {
+			tc.commits = r.RecentCommits
+		}
+
+		meta := r.Provider
+		if r.Status == protocol.ReviewRunning {
 			elapsed := int(time.Since(r.CreatedAt).Seconds())
 			if elapsed < 0 {
 				elapsed = 0
 			}
-			doingCards = append(doingCards, kanbanCard{
-				issueKey:   issueKey,
-				issueURL:   issueURL,
-				labelColor: th.Accent,
-				labelText:  "AI 自检",
-				title:      r.RepoName,
-				branch:     r.Branch,
-				summary:    emptyOr(r.Stage, r.Summary),
-				meta:       fmt.Sprintf("%s · %ds", r.Provider, elapsed),
-				liveLines:  r.LiveLines,
-				members:    []string{r.DisplayName},
-			})
-		case protocol.ReviewIssues, protocol.ReviewWarn, protocol.ReviewNeedsDecision, protocol.ReviewError:
-			lbl, col := reviewStyle(th, r.Status)
-			todoCards = append(todoCards, kanbanCard{
-				reportID:   r.ReportID,
-				canAutoFix: r.Status == protocol.ReviewIssues || r.Status == protocol.ReviewWarn,
-				issueKey:   issueKey,
-				issueURL:   issueURL,
-				labelColor: col,
-				labelText:  lbl,
-				title:      r.RepoName,
-				branch:     r.Branch,
-				summary:    r.Summary,
-				meta:       meta,
-				members:    []string{r.DisplayName},
-				fixPrompt:  r.FixPrompt,
-			})
-		case protocol.ReviewPass:
-			doneCards = append(doneCards, kanbanCard{
-				issueKey:   issueKey,
-				issueURL:   issueURL,
-				labelColor: th.Success,
-				labelText:  "通过",
-				title:      r.RepoName,
-				branch:     r.Branch,
-				summary:    r.Summary,
-				meta:       meta,
-				members:    []string{r.DisplayName},
-			})
+			meta = fmt.Sprintf("%s · %ds", r.Provider, elapsed)
+		} else if r.DurationMs > 0 {
+			meta = fmt.Sprintf("%s · %.1fs", r.Provider, float64(r.DurationMs)/1000)
+		}
+		lbl, col := reviewStyle(th, r.Status)
+		summary := r.Summary
+		if r.Status == protocol.ReviewRunning && r.Stage != "" {
+			summary = r.Stage
+		}
+		tc.replies = append(tc.replies, botReply{
+			botOwner:   r.DisplayName,
+			botTag:     "AI 自检",
+			badgeText:  lbl,
+			badgeColor: col,
+			summary:    summary,
+			meta:       meta,
+			liveLines:  r.LiveLines,
+			reportID:   r.ReportID,
+			canAutoFix: r.Status == protocol.ReviewIssues || r.Status == protocol.ReviewWarn,
+			fixPrompt:  r.FixPrompt,
+			isRunning:  r.Status == protocol.ReviewRunning,
+			isIssue:    r.Status == protocol.ReviewIssues || r.Status == protocol.ReviewWarn || r.Status == protocol.ReviewNeedsDecision || r.Status == protocol.ReviewError,
+			isPass:     r.Status == protocol.ReviewPass,
+		})
+	}
+
+	// 4. Group cross-peer guard Bot conflict replies under the same Task card
+	for _, cp := range conflicts {
+		var key string
+		if rc, ok := findRepoCfg(cp.RepoID, cp.RepoName); ok && rc.LinkedIssueKey != "" {
+			key = "issue:" + rc.LinkedIssueKey
+		} else {
+			key = "repo:" + emptyOr(cp.RepoID, cp.RepoName) + ":" + cp.SourceBranch
+		}
+		tc := getOrCreate(key)
+		if tc.repoID == "" {
+			tc.repoID = cp.RepoID
+		}
+		if tc.repoName == "" {
+			tc.repoName = cp.RepoName
+		}
+		if tc.branch == "" {
+			tc.branch = cp.SourceBranch
+		}
+		tc.members = appendUniqueMember(tc.members, cp.SourceName)
+		tc.members = appendUniqueMember(tc.members, cp.TargetName)
+
+		meta := ""
+		if cp.Status == protocol.ConflictRunning {
+			elapsed := int(time.Since(cp.CreatedAt).Seconds())
+			if elapsed < 0 {
+				elapsed = 0
+			}
+			meta = fmt.Sprintf("%ds", elapsed)
+		} else if cp.DurationMs > 0 {
+			meta = fmt.Sprintf("%.1fs", float64(cp.DurationMs)/1000)
+		}
+		lbl, col := conflictStyle(th, cp.Status)
+		summary := cp.Summary
+		if cp.Status == protocol.ConflictRunning && cp.Stage != "" {
+			summary = cp.Stage
+		}
+		tc.replies = append(tc.replies, botReply{
+			botOwner:   cp.TargetName,
+			botTag:     "护盘对比",
+			badgeText:  lbl,
+			badgeColor: col,
+			summary:    summary,
+			meta:       meta,
+			liveLines:  cp.LiveLines,
+			fixPrompt:  cp.FixPrompt,
+			isRunning:  cp.Status == protocol.ConflictRunning,
+			isIssue:    cp.Status == protocol.ConflictText || cp.Status == protocol.ConflictSemantic || cp.Status == protocol.ConflictBoth,
+			isPass:     cp.Status == protocol.ConflictClean,
+		})
+	}
+
+	// 5. Partition task cards into 3 Kanban columns: 待处理 / 执行中 / 已通过
+	var todoCards, doingCards, doneCards []*taskCard
+	for _, key := range taskOrder {
+		tc := taskMap[key]
+		hasRunning, hasIssue, hasPass := false, false, false
+		for _, rep := range tc.replies {
+			if rep.isRunning {
+				hasRunning = true
+			}
+			if rep.isIssue {
+				hasIssue = true
+			}
+			if rep.isPass {
+				hasPass = true
+			}
+		}
+		switch {
+		case hasRunning:
+			doingCards = append(doingCards, tc)
+		case hasIssue:
+			todoCards = append(todoCards, tc)
+		case hasPass:
+			doneCards = append(doneCards, tc)
+		default:
+			todoCards = append(todoCards, tc)
 		}
 	}
 
@@ -716,13 +860,13 @@ func (u *appUI) renderKanbanTab(c *ui.Context, th *ui.Theme, st protocol.HubStat
 		colBg = ui.RGBA(0, 0, 0, 0.035)
 	}
 	ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Start).Children(func() {
-		u.renderKanbanColumn(c, th, "待处理", th.Danger, todoCards, colBg, cardBg, cardBorder, "风平浪静，暂无冲突或待修项")
-		u.renderKanbanColumn(c, th, "执行中", th.Accent, doingCards, colBg, cardBg, cardBorder, "空闲待命中")
-		u.renderKanbanColumn(c, th, "已通过", th.Success, doneCards, colBg, cardBg, cardBorder, "通过的自检与无冲突记录会显示在此")
+		u.renderKanbanColumn(c, th, "待处理", th.Danger, todoCards, colBg, cardBg, cardBorder, subtleBg, "风平浪静，暂无待处理任务")
+		u.renderKanbanColumn(c, th, "执行中", th.Accent, doingCards, colBg, cardBg, cardBorder, subtleBg, "空闲待命中")
+		u.renderKanbanColumn(c, th, "已通过", th.Success, doneCards, colBg, cardBg, cardBorder, subtleBg, "全部通过的任务会归档于此")
 	})
 }
 
-func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, dotColor ui.Color, cards []kanbanCard, colBg, cardBg, cardBorder ui.Color, emptyText string) {
+func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, dotColor ui.Color, cards []*taskCard, colBg, cardBg, cardBorder, subtleBg ui.Color, emptyText string) {
 	ui.Column(c).Grow(1).Padding(8).Radius(10).Background(colBg).Border(1, cardBorder).Gap(8).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Padding(0, 2).Children(func() {
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
@@ -739,78 +883,157 @@ func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, do
 			return
 		}
 
-		maxCards := 8
+		maxCards := 6
 		if len(cards) < maxCards {
 			maxCards = len(cards)
 		}
-		for _, item := range cards[:maxCards] {
-			card := item
-			ui.Column(c).FillWidth().Padding(8, 10).Radius(8).Background(cardBg).Border(1, cardBorder).Gap(5).Children(func() {
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-					ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
-						ui.Box(c).Size(24, 5).Radius(3).Background(card.labelColor)
-						ui.Text(c, card.labelText).FontSize(10).Bold().TextColor(card.labelColor)
-					})
-					if card.meta != "" {
-						ui.Text(c, card.meta).FontSize(9.5).TextColor(th.TextMuted)
-					}
-				})
-
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(4).Children(func() {
-					ui.Text(c, truncateHead(card.title, 20)).FontSize(12).Bold().TextColor(th.Text)
-					if card.issueKey != "" {
-						iURL := card.issueURL
-						iKey := card.issueKey
-						box := ui.Box(c).Padding(1, 6).Radius(5).Background(ui.RGBA(175, 82, 222, 0.22)).Children(func() {
-							ui.Text(c, iKey).FontSize(9.5).Bold().TextColor(ui.Hex("#AF52DE"))
+		for _, tc := range cards[:maxCards] {
+			card := tc
+			ui.Column(c).FillWidth().Padding(9, 10).Radius(9).Background(cardBg).Border(1, cardBorder).Gap(7).Children(func() {
+				// ── 1. 任务头 (云效工单 / 分支任务) ──
+				ui.Column(c).FillWidth().Gap(3).Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(4).Children(func() {
+						ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+							if card.issueKey != "" {
+								iURL := card.issueURL
+								iKey := card.issueKey
+								box := ui.Box(c).Padding(1, 6).Radius(5).Background(ui.RGBA(175, 82, 222, 0.22)).Children(func() {
+									ui.Text(c, iKey).FontSize(10).Bold().TextColor(ui.Hex("#AF52DE"))
+								})
+								if box.Clicked() && iURL != "" {
+									_ = mygo.Shell.OpenExternal(iURL)
+								}
+							}
+							if card.issueType != "" {
+								u.pill(c, card.issueType, th.Accent, th.Dark)
+							}
 						})
-						if box.Clicked() && iURL != "" {
-							_ = mygo.Shell.OpenExternal(iURL)
+						if card.issueStatus != "" {
+							ui.Text(c, card.issueStatus).FontSize(9.5).TextColor(th.TextMuted)
 						}
+					})
+					taskTitle := card.issueTitle
+					if taskTitle == "" {
+						taskTitle = emptyOr(card.repoName, "未命名任务")
+					}
+					ui.Text(c, truncateHead(taskTitle, 38)).FontSize(12).Bold().TextColor(th.Text)
+					if card.repoName != "" {
+						sub := card.repoName
+						if card.branch != "" {
+							sub += " @ " + card.branch
+						}
+						ui.Text(c, truncateHead(sub, 32)).FontSize(9.5).TextColor(th.TextMuted)
 					}
 				})
-				ui.Text(c, truncateHead(card.branch, 28)).FontSize(10).TextColor(th.TextMuted)
-				ui.Text(c, truncateHead(card.summary, 52)).FontSize(11).TextColor(th.Text)
 
-				if len(card.liveLines) > 0 {
-					last := card.liveLines[len(card.liveLines)-1]
-					termBg := ui.RGBA(0, 0, 0, 0.26)
-					if !th.Dark {
-						termBg = ui.RGBA(0, 0, 0, 0.06)
-					}
-					ui.Box(c).FillWidth().Padding(4, 6).Radius(5).Background(termBg).Children(func() {
-						ui.Text(c, "> "+truncateHead(last, 32)).FontSize(9.5).TextColor(th.TextMuted)
+				// ── 2. 参与人 (负责人 + 参与队友头像) ──
+				if len(card.members) > 0 {
+					ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, "参与:").FontSize(9.5).TextColor(th.TextMuted)
+						maxM := 5
+						if len(card.members) < maxM {
+							maxM = len(card.members)
+						}
+						for _, m := range card.members[:maxM] {
+							ui.Box(c).Size(18, 18).Radius(9).Background(peerAvatarColor(m)).Center().Children(func() {
+								ui.Text(c, peerInitial(m)).FontSize(8.5).Bold().TextColor(ui.Hex("#FFFFFF"))
+							})
+						}
+						if len(card.members) > maxM {
+							ui.Text(c, fmt.Sprintf("+%d", len(card.members)-maxM)).FontSize(9).TextColor(th.TextMuted)
+						}
 					})
 				}
 
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-					ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
-						if card.canAutoFix && card.reportID != "" {
-							rid := card.reportID
-							if ui.PrimaryButton(c, "自动修复").Clicked() {
-								if err := u.ag.TriggerAutoFix(u.ctx, rid); err != nil {
-									u.showToast("无法启动修复: " + err.Error())
-								} else {
-									u.showToast("已启动本地 AI 自动修复循环")
-								}
-							}
+				// ── 3. 最近提交记录 ──
+				if len(card.commits) > 0 {
+					ui.Column(c).FillWidth().Padding(5, 7).Radius(6).Background(subtleBg).Gap(3).Children(func() {
+						ui.Text(c, fmt.Sprintf("最近提交 (%d)", len(card.commits))).FontSize(9.5).Bold().TextColor(th.TextMuted)
+						maxC := 3
+						if len(card.commits) < maxC {
+							maxC = len(card.commits)
 						}
-						if card.fixPrompt != "" {
-							pText := card.fixPrompt
-							if ui.Button(c, "复制").Clicked() {
-								mygo.Clipboard.WriteText(pText)
-								u.showToast("已复制修复指令")
+						for _, cm := range card.commits[:maxC] {
+							commit := cm
+							if ui.Column(c).FillWidth().Gap(1).Children(func() {
+								ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+									ui.Text(c, fmt.Sprintf("• %s %s", commit.ShortSHA, truncateHead(commit.Author, 8))).FontSize(9.5).Bold().TextColor(th.Text)
+									if commit.Timestamp != "" {
+										ui.Text(c, commit.Timestamp).FontSize(8.5).TextColor(th.TextMuted)
+									}
+								})
+								ui.Text(c, "  "+truncateHead(commit.Message, 28)).FontSize(9.5).TextColor(th.TextMuted)
+							}).Clicked() {
+								mygo.Clipboard.WriteText(commit.ShortSHA)
+								u.showToast("已复制 Commit " + commit.ShortSHA)
 							}
 						}
 					})
-					ui.Row(c).Gap(3).AlignItems(ui.Center).Children(func() {
-						for _, m := range card.members {
-							ui.Box(c).Size(20, 20).Radius(10).Background(peerAvatarColor(m)).Center().Children(func() {
-								ui.Text(c, peerInitial(m)).FontSize(9.5).Bold().TextColor(ui.Hex("#FFFFFF"))
+				}
+
+				// ── 4. 不同 Bot 的回复记录 ──
+				if len(card.replies) > 0 {
+					ui.Column(c).FillWidth().Gap(4).Children(func() {
+						ui.Text(c, fmt.Sprintf("Bot 回复 (%d)", len(card.replies))).FontSize(9.5).Bold().TextColor(th.TextMuted)
+						maxR := 4
+						if len(card.replies) < maxR {
+							maxR = len(card.replies)
+						}
+						for _, rp := range card.replies[:maxR] {
+							reply := rp
+							ui.Column(c).FillWidth().Padding(6, 7).Radius(6).Background(subtleBg).Border(1, cardBorder).Gap(3).Children(func() {
+								ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(4).Children(func() {
+									ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+										ui.Box(c).Size(15, 15).Radius(8).Background(peerAvatarColor(reply.botOwner)).Center().Children(func() {
+											ui.Text(c, peerInitial(reply.botOwner)).FontSize(8).Bold().TextColor(ui.Hex("#FFFFFF"))
+										})
+										ui.Text(c, truncateHead(reply.botOwner, 8)+" Bot").FontSize(10).Bold().TextColor(th.Text)
+									})
+									u.pill(c, reply.badgeText, reply.badgeColor, th.Dark)
+								})
+								if reply.meta != "" {
+									ui.Text(c, reply.botTag+" · "+reply.meta).FontSize(9).TextColor(th.TextMuted)
+								}
+								ui.Text(c, truncateHead(reply.summary, 44)).FontSize(10).TextColor(th.Text)
+
+								if len(reply.liveLines) > 0 && reply.isRunning {
+									last := reply.liveLines[len(reply.liveLines)-1]
+									termBg := ui.RGBA(0, 0, 0, 0.26)
+									if !th.Dark {
+										termBg = ui.RGBA(0, 0, 0, 0.06)
+									}
+									ui.Box(c).FillWidth().Padding(3, 5).Radius(4).Background(termBg).Children(func() {
+										ui.Text(c, "> "+truncateHead(last, 28)).FontSize(9).TextColor(th.TextMuted)
+									})
+								}
+
+								if (reply.canAutoFix && reply.reportID != "") || reply.fixPrompt != "" {
+									ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
+										if reply.canAutoFix && reply.reportID != "" {
+											rid := reply.reportID
+											if ui.PrimaryButton(c, "自动修复").Clicked() {
+												if err := u.ag.TriggerAutoFix(u.ctx, rid); err != nil {
+													u.showToast("无法启动修复: " + err.Error())
+												} else {
+													u.showToast("已启动本地 AI 自动修复循环")
+												}
+											}
+										}
+										if reply.fixPrompt != "" {
+											pText := reply.fixPrompt
+											if ui.Button(c, "复制").Clicked() {
+												mygo.Clipboard.WriteText(pText)
+												u.showToast("已复制修复指令")
+											}
+										}
+									})
+								}
 							})
 						}
 					})
-				})
+				} else {
+					ui.Text(c, "等待首次提交或点击「重检」生成 Bot 回复").FontSize(9.5).TextColor(th.TextMuted)
+				}
 			})
 		}
 	})
@@ -1524,11 +1747,12 @@ func (u *appUI) renderIssuesTab(c *ui.Context, th *ui.Theme, cfg config.Config, 
 							ui.Text(c, peerInitial(assignee)).FontSize(9.5).Bold().TextColor(ui.Hex("#FFFFFF"))
 						})
 						ui.Text(c, assignee).FontSize(11).TextColor(th.TextMuted)
-						if ui.Button(c, "关联项目").Clicked() {
+						if ui.Button(c, "关联到看板").Clicked() {
 							if err := u.ag.LinkIssueToRepo("", item); err != nil {
 								u.showToast(err.Error())
 							} else {
-								u.showToast("已关联 " + item.SerialNumber + " 到当前监听项目")
+								u.activeTab = 0
+								u.showToast("已将 " + item.SerialNumber + " 关联为看板任务卡")
 							}
 						}
 						if item.WebURL != "" {

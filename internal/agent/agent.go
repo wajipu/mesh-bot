@@ -346,6 +346,15 @@ func (a *Agent) LinkIssueToRepo(repoPath string, item yunxiao.WorkItem) error {
 			a.cfg.Repos[i].LinkedIssueKey = item.SerialNumber
 			a.cfg.Repos[i].LinkedIssueSubject = item.Subject
 			a.cfg.Repos[i].LinkedIssueURL = item.WebURL
+			a.cfg.Repos[i].LinkedIssueAssignee = item.AssignedTo.Name
+			a.cfg.Repos[i].LinkedIssueStatus = item.Status.DisplayName
+			if a.cfg.Repos[i].LinkedIssueStatus == "" {
+				a.cfg.Repos[i].LinkedIssueStatus = item.Status.Name
+			}
+			a.cfg.Repos[i].LinkedIssueType = item.WorkitemType.Name
+			if a.cfg.Repos[i].LinkedIssueType == "" {
+				a.cfg.Repos[i].LinkedIssueType = item.CategoryID
+			}
 			found = true
 			break
 		}
@@ -673,6 +682,7 @@ func (a *Agent) ScanAndPublishRepo(ctx context.Context, rc config.RepoConfig, fo
 		CommitMessage: state.CommitMessage,
 		AgentSession:  boundSession,
 		ChangedFiles:  state.ChangedFiles,
+		RecentCommits: state.RecentCommits,
 		Diff:          state.Diff,
 		Fingerprint:   state.Fingerprint,
 		CreatedAt:     time.Now().UTC(),
@@ -744,6 +754,9 @@ func (a *Agent) runSelfReview(ctx context.Context, repoPath string, snap protoco
 				SerialNumber: r.LinkedIssueKey,
 				Subject:      r.LinkedIssueSubject,
 				WebURL:       r.LinkedIssueURL,
+				Assignee:     r.LinkedIssueAssignee,
+				Status:       r.LinkedIssueStatus,
+				Type:         r.LinkedIssueType,
 			}
 			break
 		}
@@ -756,18 +769,19 @@ func (a *Agent) runSelfReview(ctx context.Context, repoPath string, snap protoco
 	}
 
 	running := protocol.ReviewReport{
-		ReportID:     reportID,
-		SnapshotID:   snap.SnapshotID,
-		PeerID:       snap.PeerID,
-		DisplayName:  snap.DisplayName,
-		RepoID:       snap.RepoID,
-		RepoName:     snap.RepoName,
-		Branch:       snap.Branch,
-		HeadCommit:   snap.HeadCommit,
-		IsWIP:        snap.IsWIP,
-		AgentSession: snap.AgentSession,
-		LinkedIssue:  linkedIssue,
-		Status:       protocol.ReviewRunning,
+		ReportID:      reportID,
+		SnapshotID:    snap.SnapshotID,
+		PeerID:        snap.PeerID,
+		DisplayName:   snap.DisplayName,
+		RepoID:        snap.RepoID,
+		RepoName:      snap.RepoName,
+		Branch:        snap.Branch,
+		HeadCommit:    snap.HeadCommit,
+		IsWIP:         snap.IsWIP,
+		AgentSession:  snap.AgentSession,
+		LinkedIssue:   linkedIssue,
+		RecentCommits: snap.RecentCommits,
+		Status:        protocol.ReviewRunning,
 		Stage:       fmt.Sprintf("调用 %s 审查中...", prov),
 		Summary:     fmt.Sprintf("%s 的 Bot (%s) 正在审查 %d 个改动文件...", snap.DisplayName, prov, len(snap.ChangedFiles)),
 		Provider:    prov,
@@ -1488,13 +1502,17 @@ func (a *Agent) refreshRepoIndex(ctx context.Context) {
 		if !r.IsEnabled() {
 			continue
 		}
-		repoID, _, err := gitops.DetectRepoID(ctx, r.Path)
-		if err == nil {
+		if st, err := gitops.InspectRepo(ctx, r.Path, r.RepoID, r.Name); err == nil {
 			a.mu.Lock()
+			repoID := st.RepoID
 			if r.RepoID != "" {
 				repoID = r.RepoID
 			}
-			a.repoIDToPath[repoID] = r.Path
+			a.repoIDToPath[repoID] = st.RepoPath
+			// Seed initial fingerprint on startup so pre-existing dirty WIP does not fire a phantom review right after launch.
+			if a.lastFP[st.RepoPath] == "" {
+				a.lastFP[st.RepoPath] = st.Fingerprint
+			}
 			a.mu.Unlock()
 		}
 	}
@@ -1520,14 +1538,15 @@ func (a *Agent) sendHeartbeat(ctx context.Context) {
 		a.repoIDToPath[st.RepoID] = st.RepoPath
 		a.mu.Unlock()
 		summaries = append(summaries, protocol.RepoSummary{
-			RepoID:       st.RepoID,
-			RepoName:     st.RepoName,
-			Branch:       st.Branch,
-			HeadCommit:   st.HeadCommit,
-			BaseCommit:   st.BaseCommit,
-			IsDirty:      st.IsDirty,
-			ChangedFiles: st.ChangedFiles,
-			UpdatedAt:    time.Now().UTC(),
+			RepoID:        st.RepoID,
+			RepoName:      st.RepoName,
+			Branch:        st.Branch,
+			HeadCommit:    st.HeadCommit,
+			BaseCommit:    st.BaseCommit,
+			IsDirty:       st.IsDirty,
+			ChangedFiles:  st.ChangedFiles,
+			RecentCommits: st.RecentCommits,
+			UpdatedAt:     time.Now().UTC(),
 		})
 	}
 
