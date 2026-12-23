@@ -9,38 +9,62 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
 
 	"mesh-bot/internal/agent"
 	"mesh-bot/internal/config"
 	"mesh-bot/internal/protocol"
 )
 
-// Run launches the pure-Go MyGo macOS status bar application backed by the given Agent.
+type appUI struct {
+	ctx    context.Context
+	ag     *agent.Agent
+	flyout *mygo.Window
+
+	mu        sync.RWMutex
+	state     protocol.HubState
+	activeTab int // 0: 总览, 1: 冲突, 2: 自检, 3: 设置
+	toastText string
+	toastExp  time.Time
+}
+
+// Run launches the pure-Go MyGo macOS status bar Popover application backed by the given Agent.
 // Must be called from main() on the main thread.
 func Run(ctx context.Context, ag *agent.Agent) error {
 	mygo.App.SetName("MeshBot")
 	mygo.App.SetActivationPolicy("accessory")
 
+	viewModel := &appUI{
+		ctx:   ctx,
+		ag:    ag,
+		state: ag.State(),
+	}
+
 	var (
-		mu   sync.Mutex
-		tray *mygo.Tray
+		trayMu sync.Mutex
+		tray   *mygo.Tray
 	)
 
 	refreshUI := func(st protocol.HubState, notif *protocol.Notification) {
-		mu.Lock()
+		viewModel.mu.Lock()
+		viewModel.state = st
+		fly := viewModel.flyout
+		viewModel.mu.Unlock()
+
+		trayMu.Lock()
 		t := tray
-		mu.Unlock()
-		if t == nil {
-			return
+		trayMu.Unlock()
+		if t != nil {
+			title, tooltip := buildTrayBadge(st)
+			t.SetTitle(title)
+			t.SetToolTip(tooltip)
 		}
-
-		title, tooltip := buildTrayBadge(st)
-		t.SetTitle(title)
-		t.SetToolTip(tooltip)
-		t.SetMenu(buildMenu(ctx, ag, st))
-
+		if fly != nil {
+			fly.Invalidate()
+		}
 		if notif != nil {
 			go sendDesktopNotification(notif)
 		}
@@ -54,18 +78,78 @@ func Run(ctx context.Context, ag *agent.Agent) error {
 		}
 
 		t, err := mygo.NewTray(mygo.TrayOptions{
-			ID:      "mesh-bot-status",
-			Title:   "🤖 MeshBot",
-			ToolTip: "MeshBot 内网多人协同评审",
-			Menu:    buildMenu(ctx, ag, ag.State()),
+			ID:              "mesh-bot-status",
+			Icon:            makeTrayIconPNG(),
+			IconIsTemplate:  true,
+			Title:           " 1",
+			MonospacedTitle: true,
+			ToolTip:         "MeshBot 内网多人协同评审",
 		})
 		if err != nil {
 			log.Printf("[trayapp] create tray failed: %v", err)
 			return
 		}
-		mu.Lock()
+
+		fly := mygo.NewFlyout(mygo.FlyoutOptions{
+			Tray:         t,
+			Placement:    mygo.PlacementBottom,
+			Width:        408,
+			Height:       536,
+			Popover:      true,
+			Focusable:    true,
+			Hidden:       true,
+			Shadow:       true,
+			Vibrancy:     mygo.VibrancyMenu,
+			CornerRadius: 12,
+			Content:      ui.View(viewModel.render),
+		})
+
+		viewModel.mu.Lock()
+		viewModel.flyout = fly
+		viewModel.mu.Unlock()
+
+		t.OnClick(func() {
+			if fly.IsVisible() {
+				fly.Hide()
+			} else {
+				fly.Invalidate()
+				fly.Show()
+			}
+		})
+
+		// Right-click provides a minimal native context menu
+		t.OnRightClick(func() {
+			t.SetMenu(mygo.NewMenu([]*mygo.MenuItem{
+				{
+					Label: "立即全员冲突检测",
+					Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+						go func() {
+							ag.TriggerAllReviews(ctx)
+							_ = ag.TriggerCheckAll(ctx)
+						}()
+					},
+				},
+				{
+					Label: "打开配置文件",
+					Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+						_ = mygo.Shell.OpenPath(ag.ConfigPath())
+					},
+				},
+				mygo.Separator(),
+				{
+					Label: "退出 MeshBot",
+					Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+						mygo.App.Quit()
+					},
+				},
+			}))
+			t.PopUpMenu()
+			t.SetMenu(nil)
+		})
+
+		trayMu.Lock()
 		tray = t
-		mu.Unlock()
+		trayMu.Unlock()
 
 		refreshUI(ag.State(), nil)
 	})
@@ -75,6 +159,517 @@ func Run(ctx context.Context, ag *agent.Agent) error {
 	})
 
 	return mygo.App.Run()
+}
+
+func (u *appUI) showToast(msg string) {
+	u.mu.Lock()
+	u.toastText = msg
+	u.toastExp = time.Now().Add(2500 * time.Millisecond)
+	fly := u.flyout
+	u.mu.Unlock()
+	if fly != nil {
+		fly.Invalidate()
+	}
+	go func(expected string) {
+		time.Sleep(2600 * time.Millisecond)
+		u.mu.Lock()
+		if u.toastText == expected && time.Now().After(u.toastExp) {
+			u.toastText = ""
+			f := u.flyout
+			u.mu.Unlock()
+			if f != nil {
+				f.Invalidate()
+			}
+			return
+		}
+		u.mu.Unlock()
+	}(msg)
+}
+
+func (u *appUI) render(c *ui.Context) {
+	th := c.Theme()
+	u.mu.RLock()
+	st := u.state
+	toast := u.toastText
+	if time.Now().After(u.toastExp) {
+		toast = ""
+	}
+	u.mu.RUnlock()
+
+	cfg := u.ag.Config()
+	conflicts := latestConflictsPerPair(st.Conflicts)
+	activeConflicts := 0
+	for _, cp := range conflicts {
+		if cp.Status == protocol.ConflictText || cp.Status == protocol.ConflictSemantic || cp.Status == protocol.ConflictBoth {
+			activeConflicts++
+		}
+	}
+
+	// Refined surface colors adapted cleanly to dark/light vibrancy
+	cardBg := ui.RGBA(255, 255, 255, 0.055)
+	cardBorder := ui.RGBA(255, 255, 255, 0.09)
+	subtleBg := ui.RGBA(255, 255, 255, 0.04)
+	if !th.Dark {
+		cardBg = ui.RGBA(255, 255, 255, 0.72)
+		cardBorder = ui.RGBA(0, 0, 0, 0.08)
+		subtleBg = ui.RGBA(0, 0, 0, 0.035)
+	}
+
+	ui.Column(c).Fill().Children(func() {
+		// ── Header ──────────────────────────────────────────────
+		ui.Row(c).FillWidth().Padding(14, 16, 10, 16).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+			ui.Column(c).Gap(2).Children(func() {
+				ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
+					dotColor := statusDotColor(th, st)
+					ui.Box(c).Size(8, 8).Radius(4).Background(dotColor)
+					ui.Text(c, "MeshBot").FontSize(14.5).Bold().TextColor(th.Text)
+					u.pill(c, statusLabel(st), dotColor, th.Dark)
+				})
+				hubText := cfg.HubURL
+				if cfg.EmbedHub {
+					hubText = "Hub " + guessLANAddress(cfg.HubListenAddr)
+				}
+				ui.Text(c, fmt.Sprintf("%s  ·  %s", hubText, u.ag.ResolvedAIProvider())).
+					FontSize(11).TextColor(th.TextMuted)
+			})
+
+			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+				if ui.Button(c, "重检").Clicked() {
+					go func() {
+						u.ag.TriggerAllReviews(u.ctx)
+						_ = u.ag.TriggerCheckAll(u.ctx)
+					}()
+					u.showToast("已触发全员自检与冲突对比")
+				}
+				pauseTxt := "暂停"
+				if st.Paused {
+					pauseTxt = "恢复"
+				}
+				if ui.Button(c, pauseTxt).Clicked() {
+					u.ag.SetPaused(!st.Paused)
+					if !st.Paused {
+						u.showToast("已暂停自动监听")
+					} else {
+						u.showToast("已恢复自动监听")
+					}
+				}
+			})
+		})
+
+		// ── Segmented Navigation ────────────────────────────────
+		conflictTab := "冲突"
+		if activeConflicts > 0 {
+			conflictTab = fmt.Sprintf("冲突 (%d)", activeConflicts)
+		}
+		ui.Box(c).FillWidth().Padding(0, 16, 10, 16).Children(func() {
+			ui.Segmented(c, &u.activeTab, "总览", conflictTab, "自检", "设置").FillWidth()
+		})
+
+		ui.Divider(c)
+
+		// ── Scrollable Body ─────────────────────────────────────
+		ui.Scroll(c).Grow(1).FillWidth().Children(func() {
+			ui.Column(c).FillWidth().Padding(12, 16, 14, 16).Gap(12).Children(func() {
+				switch u.activeTab {
+				case 0:
+					u.renderOverviewTab(c, th, st, cfg, cardBg, cardBorder, subtleBg)
+				case 1:
+					u.renderConflictsTab(c, th, conflicts, cardBg, cardBorder, subtleBg)
+				case 2:
+					u.renderReviewsTab(c, th, st, cardBg, cardBorder, subtleBg)
+				case 3:
+					u.renderSettingsTab(c, th, cfg, cardBg, cardBorder)
+				}
+			})
+		})
+
+		// ── Footer ──────────────────────────────────────────────
+		ui.Divider(c)
+		ui.Row(c).FillWidth().Padding(8, 16, 10, 16).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+			footerText := toast
+			footerColor := th.Accent
+			if footerText == "" {
+				online := 0
+				for _, p := range st.Peers {
+					if p.Online {
+						online++
+					}
+				}
+				footerText = fmt.Sprintf("%d 位队友在线 · %d 个监听项目", online, countEnabledRepos(cfg.Repos))
+				footerColor = th.TextMuted
+			}
+			ui.Text(c, footerText).FontSize(11).TextColor(footerColor)
+
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				if ui.Button(c, "复制地址").Clicked() {
+					addr := cfg.HubURL
+					if cfg.EmbedHub {
+						addr = "http://" + guessLANAddress(cfg.HubListenAddr)
+					}
+					mygo.Clipboard.WriteText(addr)
+					u.showToast("已复制 Hub 地址")
+				}
+				if ui.Button(c, "退出").Clicked() {
+					mygo.App.Quit()
+				}
+			})
+		})
+	})
+}
+
+func (u *appUI) renderOverviewTab(c *ui.Context, th *ui.Theme, st protocol.HubState, cfg config.Config, cardBg, cardBorder, subtleBg ui.Color) {
+	// Section 1: Online Peers
+	u.sectionHeader(c, th, fmt.Sprintf("内网队友 (%d)", len(st.Peers)), "", nil)
+	if len(st.Peers) == 0 {
+		u.emptyCard(c, th, subtleBg, cardBorder, "暂无在线队友", "点击底部「复制地址」发给内网同事接入")
+	} else {
+		ui.Column(c).FillWidth().Gap(8).Children(func() {
+			for _, p := range st.Peers {
+				peer := p
+				isMe := peer.PeerID == cfg.PeerID
+				name := peer.DisplayName
+				if isMe {
+					name += " (我)"
+				}
+				dotColor := th.TextMuted
+				statusTxt := "离线"
+				if peer.Online {
+					dotColor = th.Success
+					statusTxt = "在线"
+				}
+				repoLine := "暂未添加监听项目"
+				if len(peer.Repos) > 0 {
+					r0 := peer.Repos[0]
+					repoLine = fmt.Sprintf("%s @ %s", r0.RepoName, r0.Branch)
+					if r0.IsDirty {
+						repoLine += " · WIP"
+					}
+					if len(peer.Repos) > 1 {
+						repoLine += fmt.Sprintf(" (+%d)", len(peer.Repos)-1)
+					}
+				}
+
+				ui.Row(c).FillWidth().Padding(10, 12).Radius(10).Background(cardBg).Border(1, cardBorder).
+					AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10).Children(func() {
+					ui.Row(c).Gap(10).AlignItems(ui.Center).Grow(1).Children(func() {
+						ui.Avatar(c, peer.DisplayName, nil)
+						ui.Column(c).Gap(2).Grow(1).Children(func() {
+							ui.Text(c, name).FontSize(13).Bold().TextColor(th.Text)
+							ui.Text(c, repoLine).FontSize(11).TextColor(th.TextMuted)
+						})
+					})
+					u.pill(c, statusTxt, dotColor, th.Dark)
+				})
+			}
+		})
+	}
+
+	// Section 2: Watched Projects
+	u.sectionHeader(c, th, fmt.Sprintf("监听项目 (%d/%d)", countEnabledRepos(cfg.Repos), len(cfg.Repos)), "+ 添加项目", func() {
+		go func() {
+			paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+				Title:       "选择要监听的 Git 项目目录",
+				Directory:   true,
+				Multiple:    false,
+				ButtonLabel: "添加监听",
+			})
+			if err != nil || len(paths) == 0 {
+				return
+			}
+			if rc, err := u.ag.AddRepo(u.ctx, paths[0], true); err != nil {
+				u.showToast("添加失败: " + err.Error())
+			} else {
+				u.showToast("已添加项目 " + rc.Name)
+			}
+		}()
+	})
+
+	if len(cfg.Repos) == 0 {
+		ui.Column(c).FillWidth().Padding(16).Radius(10).Background(subtleBg).Border(1, cardBorder).
+			AlignItems(ui.Center).Gap(8).Children(func() {
+			ui.Text(c, "尚未添加要监听的 Git 项目").FontSize(12.5).TextColor(th.Text)
+			ui.Text(c, "MeshBot 仅监听你显式添加的项目，不扫描系统其他目录").FontSize(11).TextColor(th.TextMuted)
+			if ui.PrimaryButton(c, "+ 添加第一个项目").Clicked() {
+				go func() {
+					paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+						Title:       "选择要监听的 Git 项目目录",
+						Directory:   true,
+						Multiple:    false,
+						ButtonLabel: "添加监听",
+					})
+					if err != nil || len(paths) == 0 {
+						return
+					}
+					if rc, err := u.ag.AddRepo(u.ctx, paths[0], true); err != nil {
+						u.showToast("添加失败: " + err.Error())
+					} else {
+						u.showToast("已添加项目 " + rc.Name)
+					}
+				}()
+			}
+		})
+	} else {
+		ui.Column(c).FillWidth().Gap(8).Children(func() {
+			for _, r := range cfg.Repos {
+				rc := r
+				on := rc.IsEnabled()
+				ui.Column(c).FillWidth().Padding(10, 12).Radius(10).Background(cardBg).Border(1, cardBorder).Gap(6).Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+						ui.Column(c).Gap(2).Grow(1).Children(func() {
+							ui.Text(c, emptyOr(rc.Name, rc.Path)).FontSize(13).Bold().TextColor(th.Text)
+							ui.Text(c, truncatePath(rc.Path, 38)).FontSize(10.5).TextColor(th.TextMuted)
+						})
+						if ui.Switch(c, &on).Clicked() {
+							u.ag.ToggleRepoEnabled(rc.Path)
+						}
+					})
+					ui.Row(c).Gap(6).Children(func() {
+						if ui.Button(c, "立即扫描").Clicked() {
+							go u.ag.ScanAndPublishRepo(u.ctx, rc, true)
+							u.showToast("正在扫描 " + rc.Name)
+						}
+						if ui.Button(c, "移除").Clicked() {
+							go u.ag.RemoveRepo(rc.Path)
+							u.showToast("已移除 " + rc.Name)
+						}
+					})
+				})
+			}
+		})
+	}
+}
+
+func (u *appUI) renderConflictsTab(c *ui.Context, th *ui.Theme, conflicts []protocol.ConflictReport, cardBg, cardBorder, subtleBg ui.Color) {
+	if len(conflicts) == 0 {
+		u.emptyCard(c, th, subtleBg, cardBorder, "暂无跨人冲突记录", "当队友提交改动且与你的分支重叠或接口变更时，将在此实时显示")
+		return
+	}
+	for _, item := range conflicts {
+		rep := item
+		label, accent := conflictStyle(th, rep.Status)
+		ui.Column(c).FillWidth().Padding(11, 12).Radius(10).Background(cardBg).Border(1, cardBorder).Gap(6).Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+				ui.Text(c, fmt.Sprintf("%s  ↔  %s", rep.SourceName, rep.TargetName)).FontSize(13).Bold().TextColor(th.Text)
+				u.pill(c, label, accent, th.Dark)
+			})
+			ui.Text(c, fmt.Sprintf("%s  ·  %s vs %s", rep.RepoName, rep.SourceBranch, rep.TargetBranch)).
+				FontSize(11).TextColor(th.TextMuted)
+			summary := rep.Summary
+			if rep.Status == protocol.ConflictRunning && rep.Stage != "" {
+				summary = rep.Stage
+			}
+			ui.Text(c, summary).FontSize(12).TextColor(th.Text)
+
+			if len(rep.TextConflicts) > 0 {
+				ui.Column(c).FillWidth().Padding(6, 8).Radius(6).Background(subtleBg).Gap(3).Children(func() {
+					for _, tc := range rep.TextConflicts {
+						ui.Text(c, fmt.Sprintf("• %s — %s", tc.File, tc.Reason)).FontSize(11).TextColor(th.TextMuted)
+					}
+				})
+			}
+			if len(rep.SemanticConflicts) > 0 {
+				ui.Column(c).FillWidth().Padding(6, 8).Radius(6).Background(subtleBg).Gap(3).Children(func() {
+					for _, sc := range rep.SemanticConflicts {
+						ui.Text(c, fmt.Sprintf("• [%s] %s：%s", sc.Severity, sc.Title, sc.Detail)).FontSize(11).TextColor(th.TextMuted)
+					}
+				})
+			}
+			if rep.FixPrompt != "" {
+				promptText := rep.FixPrompt
+				ui.Row(c).FillWidth().Justify(ui.End).Children(func() {
+					if ui.Button(c, "复制修复指令").Clicked() {
+						mygo.Clipboard.WriteText(promptText)
+						u.showToast("已复制修复指令到剪贴板")
+					}
+				})
+			}
+		})
+	}
+}
+
+func (u *appUI) renderReviewsTab(c *ui.Context, th *ui.Theme, st protocol.HubState, cardBg, cardBorder, subtleBg ui.Color) {
+	u.sectionHeader(c, th, fmt.Sprintf("代码自检记录 (%d)", len(st.Reviews)), "", nil)
+	if len(st.Reviews) == 0 {
+		u.emptyCard(c, th, subtleBg, cardBorder, "暂无自检记录", "添加监听项目后，每次 commit 或 WIP 变动会自动触发本机 AI 自检")
+	} else {
+		maxShow := 8
+		if len(st.Reviews) < maxShow {
+			maxShow = len(st.Reviews)
+		}
+		for _, item := range st.Reviews[:maxShow] {
+			rep := item
+			label, accent := reviewStyle(th, rep.Status)
+			ui.Column(c).FillWidth().Padding(11, 12).Radius(10).Background(cardBg).Border(1, cardBorder).Gap(5).Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+					ui.Text(c, fmt.Sprintf("%s  ·  %s", rep.DisplayName, rep.RepoName)).FontSize(13).Bold().TextColor(th.Text)
+					u.pill(c, label, accent, th.Dark)
+				})
+				meta := fmt.Sprintf("%s  ·  %s", rep.Branch, rep.Provider)
+				if rep.DurationMs > 0 {
+					meta += fmt.Sprintf("  ·  %.1fs", float64(rep.DurationMs)/1000)
+				}
+				ui.Text(c, meta).FontSize(11).TextColor(th.TextMuted)
+				summary := rep.Summary
+				if rep.Status == protocol.ReviewRunning && rep.Stage != "" {
+					summary = rep.Stage
+				}
+				ui.Text(c, summary).FontSize(12).TextColor(th.Text)
+				for _, f := range rep.Findings {
+					ui.Text(c, fmt.Sprintf("• [%s] %s：%s", f.Severity, f.Title, f.Detail)).FontSize(11).TextColor(th.TextMuted)
+				}
+				if rep.FixPrompt != "" {
+					promptText := rep.FixPrompt
+					ui.Row(c).FillWidth().Justify(ui.End).Children(func() {
+						if ui.Button(c, "复制修复指令").Clicked() {
+							mygo.Clipboard.WriteText(promptText)
+							u.showToast("已复制修复指令")
+						}
+					})
+				}
+			})
+		}
+	}
+
+	// Compact live logs section
+	u.sectionHeader(c, th, fmt.Sprintf("最近运行日志 (%d)", len(st.Logs)), "复制日志", func() {
+		mygo.Clipboard.WriteText(strings.Join(st.Logs, "\n"))
+		u.showToast("已复制全部运行日志")
+	})
+	if len(st.Logs) > 0 {
+		ui.Column(c).FillWidth().Padding(8, 10).Radius(8).Background(subtleBg).Border(1, cardBorder).Gap(3).Children(func() {
+			maxLogs := 10
+			if len(st.Logs) < maxLogs {
+				maxLogs = len(st.Logs)
+			}
+			for _, line := range st.Logs[:maxLogs] {
+				ui.Text(c, line).FontSize(10.5).TextColor(th.TextMuted)
+			}
+		})
+	}
+}
+
+func (u *appUI) renderSettingsTab(c *ui.Context, th *ui.Theme, cfg config.Config, cardBg, cardBorder ui.Color) {
+	u.sectionHeader(c, th, "处理策略", "", nil)
+	ui.Column(c).FillWidth().Padding(4, 12).Radius(10).Background(cardBg).Border(1, cardBorder).Children(func() {
+		u.switchRow(c, th, "自动单人代码自检", "commit 后由本机 AI CLI 审查", cfg.AutoSelfReview, func() {
+			u.ag.UpdatePolicy(func(c *config.Config) { c.AutoSelfReview = !c.AutoSelfReview })
+		})
+		ui.Divider(c)
+		u.switchRow(c, th, "自动护盘跨人冲突检测", "收到队友广播时零侵入对比冲突", cfg.AutoGuardCheck, func() {
+			u.ag.UpdatePolicy(func(c *config.Config) { c.AutoGuardCheck = !c.AutoGuardCheck })
+		})
+		ui.Divider(c)
+		u.switchRow(c, th, "L2 AI 语义/接口冲突分析", "关闭时仅跑毫秒级 L1 文本预检", cfg.AutoSemanticCheck, func() {
+			u.ag.UpdatePolicy(func(c *config.Config) { c.AutoSemanticCheck = !c.AutoSemanticCheck })
+		})
+		ui.Divider(c)
+		u.switchRow(c, th, "监听未提交 WIP 改动", fmt.Sprintf("防抖 %ds，停手后再触发分析", cfg.WIPDebounceSec), cfg.EnableWIPWatch, func() {
+			u.ag.UpdatePolicy(func(c *config.Config) { c.EnableWIPWatch = !c.EnableWIPWatch })
+		})
+		ui.Divider(c)
+		u.switchRow(c, th, "飞书群推送多人协调", "仅推送跨人冲突与需拍板事项", cfg.Feishu.Enabled, func() {
+			u.ag.UpdatePolicy(func(c *config.Config) { c.Feishu.Enabled = !c.Feishu.Enabled })
+		})
+	})
+
+	u.sectionHeader(c, th, "本地 AI CLI", "", nil)
+	ui.Column(c).FillWidth().Padding(10, 12).Radius(10).Background(cardBg).Border(1, cardBorder).Gap(8).Children(func() {
+		selected := cfg.AICLI
+		opts := []string{"auto", "codex", "claude", "agy", "pi", "opencode", "gemini", "mock", "disabled"}
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+			ui.Column(c).Gap(2).Children(func() {
+				ui.Text(c, "审查引擎").FontSize(12.5).Bold().TextColor(th.Text)
+				ui.Text(c, "当前解析: "+u.ag.ResolvedAIProvider()).FontSize(11).TextColor(th.TextMuted)
+			})
+			if ui.Select(c, &selected, opts).Changed() {
+				u.ag.SetAICLI(selected)
+				u.showToast("已切换 AI CLI: " + selected)
+			}
+		})
+		ui.Text(c, fmt.Sprintf("并发上限 %d  ·  超时 %ds  ·  Diff 上限 %d 字符", cfg.Concurrency, cfg.AITimeoutSec, cfg.MaxDiffChars)).
+			FontSize(11).TextColor(th.TextMuted)
+	})
+
+	u.sectionHeader(c, th, "工具与调试", "", nil)
+	ui.Column(c).FillWidth().Gap(8).Children(func() {
+		ui.Row(c).FillWidth().Gap(8).Children(func() {
+			if ui.Button(c, "测试桌面通知").Grow(1).Clicked() {
+				go sendDesktopNotification(&protocol.Notification{
+					ID:       "test-local",
+					Title:    "MeshBot 本机提醒正常",
+					Subtitle: "状态栏通知测试",
+					Body:     "单人自检与跨人冲突提醒都会在这里弹出",
+				})
+				u.showToast("已发送桌面通知")
+			}
+			if ui.Button(c, "测试飞书卡片").Grow(1).Clicked() {
+				go func() {
+					if err := u.ag.TestFeishu(u.ctx); err != nil {
+						u.showToast("飞书发送失败: " + err.Error())
+					} else {
+						u.showToast("飞书测试卡片已发送")
+					}
+				}()
+			}
+		})
+		ui.Row(c).FillWidth().Gap(8).Children(func() {
+			if ui.Button(c, "复用 koklam AI 参数").Grow(1).Clicked() {
+				go func() {
+					if _, err := u.ag.ImportFromKoklam(u.ctx, false); err != nil {
+						u.showToast("读取失败: " + err.Error())
+					} else {
+						u.showToast("已同步 koklam AI 参数")
+					}
+				}()
+			}
+			if ui.Button(c, "打开 config.json").Grow(1).Clicked() {
+				_ = mygo.Shell.OpenPath(u.ag.ConfigPath())
+			}
+		})
+	})
+}
+
+func (u *appUI) sectionHeader(c *ui.Context, th *ui.Theme, title, actionLabel string, onAction func()) {
+	ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+		ui.Text(c, title).FontSize(11.5).Bold().TextColor(th.TextMuted)
+		if actionLabel != "" && onAction != nil {
+			if ui.Button(c, actionLabel).Clicked() {
+				onAction()
+			}
+		}
+	})
+}
+
+func (u *appUI) switchRow(c *ui.Context, th *ui.Theme, title, desc string, val bool, toggle func()) {
+	v := val
+	ui.Row(c).FillWidth().Padding(8, 0).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10).Children(func() {
+		ui.Column(c).Gap(1).Grow(1).Children(func() {
+			ui.Text(c, title).FontSize(12.5).TextColor(th.Text)
+			ui.Text(c, desc).FontSize(10.5).TextColor(th.TextMuted)
+		})
+		if ui.Switch(c, &v).Clicked() {
+			toggle()
+		}
+	})
+}
+
+func (u *appUI) emptyCard(c *ui.Context, th *ui.Theme, bg, border ui.Color, title, desc string) {
+	ui.Column(c).FillWidth().Padding(16).Radius(10).Background(bg).Border(1, border).
+		AlignItems(ui.Center).Gap(4).Children(func() {
+		ui.Text(c, title).FontSize(12.5).TextColor(th.Text)
+		ui.Text(c, desc).FontSize(11).TextColor(th.TextMuted)
+	})
+}
+
+func (u *appUI) pill(c *ui.Context, text string, accent ui.Color, dark bool) {
+	bg := accent
+	bg.A = 46
+	if !dark {
+		bg.A = 36
+	}
+	ui.Box(c).Padding(2, 8).Radius(99).Background(bg).Children(func() {
+		ui.Text(c, text).FontSize(10.5).Bold().TextColor(accent)
+	})
 }
 
 func sendDesktopNotification(notif *protocol.Notification) {
@@ -96,10 +691,10 @@ func sendDesktopNotification(notif *protocol.Notification) {
 
 func buildTrayBadge(st protocol.HubState) (string, string) {
 	if !st.Connected {
-		return "⚪ 离线", "MeshBot 未连接到内网 Hub"
+		return " 离线", "MeshBot 未连接到内网 Hub"
 	}
 	if st.Paused {
-		return "⏸ 已暂停", "MeshBot 自动检测已暂停"
+		return " 暂停", "MeshBot 自动检测已暂停"
 	}
 
 	onlinePeers := 0
@@ -127,533 +722,74 @@ func buildTrayBadge(st protocol.HubState) (string, string) {
 	}
 
 	if conflictCount > 0 {
-		return fmt.Sprintf("⚠️ %d冲突 · %d人", conflictCount, onlinePeers),
+		return fmt.Sprintf(" !%d", conflictCount),
 			fmt.Sprintf("MeshBot: %d 人在线，发现 %d 处跨人冲突", onlinePeers, conflictCount)
 	}
 	if runningCount > 0 {
-		return fmt.Sprintf("🔄 检测中 · %d人", onlinePeers),
+		return " …",
 			fmt.Sprintf("MeshBot: %d 人在线，Bot 正在评审/检测冲突", onlinePeers)
 	}
-	return fmt.Sprintf("🟢 %d人在线", onlinePeers),
+	return fmt.Sprintf(" %d", onlinePeers),
 		fmt.Sprintf("MeshBot: %d 人在线，当前无冲突", onlinePeers)
 }
 
-func buildMenu(ctx context.Context, ag *agent.Agent, st protocol.HubState) *mygo.Menu {
-	cfg := ag.Config()
-	items := []*mygo.MenuItem{}
-
-	// 1. Header status
-	connBadge := "离线"
-	connColor := "#8E8E93"
-	if st.Connected {
-		if st.Paused {
-			connBadge = "已暂停"
-			connColor = "#FF9500"
-		} else {
-			connBadge = "运行中"
-			connColor = "#34C759"
-		}
+func statusDotColor(th *ui.Theme, st protocol.HubState) ui.Color {
+	if !st.Connected {
+		return th.TextMuted
 	}
-	hubDesc := cfg.HubURL
-	if cfg.EmbedHub {
-		hubDesc = fmt.Sprintf("本机 Hub (%s)", guessLANAddress(cfg.HubListenAddr))
-	}
-	modelInfo := ag.ResolvedAIProvider()
-	if cfg.ReviewModel != "" {
-		modelInfo += "/" + cfg.ReviewModel
-	}
-	items = append(items, &mygo.MenuItem{
-		Label:          fmt.Sprintf("🤖 %s 的 Bot", cfg.DisplayName),
-		Subtitle:       fmt.Sprintf("%s · AI: %s", hubDesc, modelInfo),
-		Badge:          connBadge,
-		BadgeShape:     mygo.BadgeShapePill,
-		BadgeColor:     connColor,
-		BadgeTextColor: "#FFFFFF",
-		Disabled:       true,
-	})
-	items = append(items, mygo.Separator())
-
-	// 2. Online peers
-	items = append(items, &mygo.MenuItem{
-		Label:    fmt.Sprintf("👥 内网队友 (%d)", len(st.Peers)),
-		Disabled: true,
-	})
-	if len(st.Peers) == 0 {
-		items = append(items, &mygo.MenuItem{
-			Label:    "暂无其他在线队友",
-			Disabled: true,
-		})
-	} else {
-		for _, p := range st.Peers {
-			peer := p
-			isMe := peer.PeerID == cfg.PeerID
-			label := peer.DisplayName
-			if isMe {
-				label += " (我)"
-			}
-			subtitle := "暂无监听仓库"
-			if len(peer.Repos) > 0 {
-				r0 := peer.Repos[0]
-				wip := ""
-				if r0.IsDirty {
-					wip = " · WIP"
-				}
-				subtitle = fmt.Sprintf("%s @ %s%s", r0.RepoName, r0.Branch, wip)
-			}
-
-			badge := "离线"
-			badgeColor := "#8E8E93"
-			if peer.Online {
-				badge = "在线"
-				badgeColor = "#34C759"
-			}
-
-			var sub []*mygo.MenuItem
-			sub = append(sub, &mygo.MenuItem{
-				Label:    fmt.Sprintf("主机: %s  |  AI: %s", peer.Hostname, emptyOr(peer.AIProvider, "未知")),
-				Disabled: true,
-			})
-			for _, repo := range peer.Repos {
-				filesDesc := fmt.Sprintf("%d 个改动文件", len(repo.ChangedFiles))
-				if len(repo.ChangedFiles) > 0 {
-					maxShow := 3
-					if len(repo.ChangedFiles) < maxShow {
-						maxShow = len(repo.ChangedFiles)
-					}
-					filesDesc = strings.Join(repo.ChangedFiles[:maxShow], ", ")
-					if len(repo.ChangedFiles) > maxShow {
-						filesDesc += fmt.Sprintf(" 等%d个文件", len(repo.ChangedFiles))
-					}
-				}
-				sub = append(sub, &mygo.MenuItem{
-					Label:    fmt.Sprintf("📦 %s @ %s", repo.RepoName, repo.Branch),
-					Subtitle: filesDesc,
-					Disabled: true,
-				})
-			}
-
-			items = append(items, &mygo.MenuItem{
-				Label:          label,
-				Subtitle:       subtitle,
-				Badge:          badge,
-				BadgeShape:     mygo.BadgeShapePill,
-				BadgeColor:     badgeColor,
-				BadgeTextColor: "#FFFFFF",
-				Submenu:        sub,
-			})
-		}
-	}
-
-	items = append(items, mygo.Separator())
-
-	// 3. Cross-peer Conflict Radar
-	latestConflicts := latestConflictsPerPair(st.Conflicts)
-	items = append(items, &mygo.MenuItem{
-		Label:    fmt.Sprintf("⚡ 跨人冲突雷达 (%d)", len(latestConflicts)),
-		Disabled: true,
-	})
-	if len(latestConflicts) == 0 {
-		items = append(items, &mygo.MenuItem{
-			Label:    "暂无跨人冲突检测记录",
-			Disabled: true,
-		})
-	} else {
-		maxShow := 8
-		if len(latestConflicts) < maxShow {
-			maxShow = len(latestConflicts)
-		}
-		for _, c := range latestConflicts[:maxShow] {
-			rep := c
-			badge, color := conflictBadge(rep.Status)
-			summaryLine := rep.Summary
-			if rep.Status == protocol.ConflictRunning && rep.Stage != "" {
-				summaryLine = rep.Stage
-			}
-			var sub []*mygo.MenuItem
-			meta := fmt.Sprintf("仓库: %s (%s ↔ %s)", rep.RepoName, rep.SourceBranch, rep.TargetBranch)
-			if rep.DurationMs > 0 {
-				meta += fmt.Sprintf(" · %.1fs", float64(rep.DurationMs)/1000)
-			}
-			sub = append(sub, &mygo.MenuItem{
-				Label:    meta,
-				Subtitle: rep.Summary,
-				Disabled: true,
-			})
-			if len(rep.TextConflicts) > 0 {
-				sub = append(sub, mygo.Separator())
-				sub = append(sub, &mygo.MenuItem{Label: "L1 文本合并冲突：", Disabled: true})
-				for _, tc := range rep.TextConflicts {
-					sub = append(sub, &mygo.MenuItem{
-						Label:    "• " + tc.File,
-						Subtitle: tc.Reason,
-						Disabled: true,
-					})
-				}
-			}
-			if len(rep.SemanticConflicts) > 0 {
-				sub = append(sub, mygo.Separator())
-				sub = append(sub, &mygo.MenuItem{Label: "L2 AI 语义/接口冲突：", Disabled: true})
-				for _, sc := range rep.SemanticConflicts {
-					sub = append(sub, &mygo.MenuItem{
-						Label:    fmt.Sprintf("• [%s] %s", sc.Severity, sc.Title),
-						Subtitle: sc.Detail,
-						Disabled: true,
-					})
-				}
-			}
-			if rep.FixPrompt != "" {
-				promptText := rep.FixPrompt
-				sub = append(sub, mygo.Separator())
-				sub = append(sub, &mygo.MenuItem{
-					Label: "📋 复制修复指令给 AI Agent",
-					Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-						mygo.Clipboard.WriteText(promptText)
-					},
-				})
-			}
-
-			items = append(items, &mygo.MenuItem{
-				Label:          fmt.Sprintf("%s ↔ %s", rep.SourceName, rep.TargetName),
-				Subtitle:       fmt.Sprintf("%s · %s", rep.RepoName, truncateStr(summaryLine, 42)),
-				Badge:          badge,
-				BadgeShape:     mygo.BadgeShapePill,
-				BadgeColor:     color,
-				BadgeTextColor: "#FFFFFF",
-				Submenu:        sub,
-			})
-		}
-	}
-
-	items = append(items, mygo.Separator())
-
-	// 4. Self-Review Reports
-	items = append(items, &mygo.MenuItem{
-		Label:    fmt.Sprintf("📝 Bot 代码自检 (%d)", len(st.Reviews)),
-		Disabled: true,
-	})
-	if len(st.Reviews) == 0 {
-		items = append(items, &mygo.MenuItem{
-			Label:    "暂无自检记录（commit 后自动触发）",
-			Disabled: true,
-		})
-	} else {
-		maxShow := 6
-		if len(st.Reviews) < maxShow {
-			maxShow = len(st.Reviews)
-		}
-		for _, r := range st.Reviews[:maxShow] {
-			rep := r
-			badge, color := reviewBadge(rep.Status)
-			summaryLine := rep.Summary
-			if rep.Status == protocol.ReviewRunning && rep.Stage != "" {
-				summaryLine = rep.Stage
-			}
-			var sub []*mygo.MenuItem
-			meta := fmt.Sprintf("%s @ %s (%s)", rep.RepoName, rep.Branch, rep.Provider)
-			if rep.DurationMs > 0 {
-				meta += fmt.Sprintf(" · %.1fs", float64(rep.DurationMs)/1000)
-			}
-			sub = append(sub, &mygo.MenuItem{
-				Label:    meta,
-				Subtitle: rep.Summary,
-				Disabled: true,
-			})
-			for _, f := range rep.Findings {
-				sub = append(sub, &mygo.MenuItem{
-					Label:    fmt.Sprintf("• [%s] %s", f.Severity, f.Title),
-					Subtitle: f.Detail,
-					Disabled: true,
-				})
-			}
-			if rep.FixPrompt != "" {
-				promptText := rep.FixPrompt
-				sub = append(sub, mygo.Separator())
-				sub = append(sub, &mygo.MenuItem{
-					Label: "📋 复制修复指令给 AI Agent",
-					Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-						mygo.Clipboard.WriteText(promptText)
-					},
-				})
-			}
-			items = append(items, &mygo.MenuItem{
-				Label:          fmt.Sprintf("%s · %s", rep.DisplayName, rep.RepoName),
-				Subtitle:       truncateStr(summaryLine, 42),
-				Badge:          badge,
-				BadgeShape:     mygo.BadgeShapePill,
-				BadgeColor:     color,
-				BadgeTextColor: "#FFFFFF",
-				Submenu:        sub,
-			})
-		}
-	}
-
-	items = append(items, mygo.Separator())
-
-	// 5. Watched Repos Management (only explicitly configured projects are monitored)
-	var repoSub []*mygo.MenuItem
-	repoSub = append(repoSub, &mygo.MenuItem{
-		Label: "➕ 添加本地 Git 项目...",
-		Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-			go func() {
-				paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-					Title:       "选择要监听的 Git 项目目录",
-					Directory:   true,
-					Multiple:    false,
-					ButtonLabel: "添加监听",
-				})
-				if err != nil || len(paths) == 0 {
-					return
-				}
-				if _, err := ag.AddRepo(ctx, paths[0], true); err != nil {
-					mygo.Dialog.Error("添加项目失败", err.Error())
-				}
-			}()
-		},
-	})
-	enabledRepos := 0
-	if len(cfg.Repos) > 0 {
-		repoSub = append(repoSub, mygo.Separator())
-		for _, r := range cfg.Repos {
-			rc := r
-			isOn := rc.IsEnabled()
-			if isOn {
-				enabledRepos++
-			}
-			badge := "已停用"
-			badgeColor := "#8E8E93"
-			if isOn {
-				badge = "监听中"
-				badgeColor = "#34C759"
-			}
-			repoSub = append(repoSub, &mygo.MenuItem{
-				Label:          fmt.Sprintf("📦 %s", emptyOr(rc.Name, rc.Path)),
-				Subtitle:       rc.Path,
-				Badge:          badge,
-				BadgeShape:     mygo.BadgeShapePill,
-				BadgeColor:     badgeColor,
-				BadgeTextColor: "#FFFFFF",
-				Submenu: []*mygo.MenuItem{
-					{
-						Label:    "启用该项目监听",
-						Type:     mygo.MenuItemCheckbox,
-						Checked:  isOn,
-						KeepOpen: true,
-						Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-							ag.ToggleRepoEnabled(rc.Path)
-						},
-					},
-					{
-						Label: "🔍 立即扫描并自检",
-						Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-							go ag.ScanAndPublishRepo(ctx, rc, true)
-						},
-					},
-					mygo.Separator(),
-					{
-						Label: "🗑 移除监听",
-						Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-							go ag.RemoveRepo(rc.Path)
-						},
-					},
-				},
-			})
-		}
-	}
-
-	// AI CLI Selector (matching koklam-pr-bot's full local CLI matrix)
-	aiOptions := []string{"auto", "codex", "claude", "agy", "pi", "opencode", "gemini", "mock", "disabled"}
-	var aiSub []*mygo.MenuItem
-	for _, opt := range aiOptions {
-		provider := opt
-		aiSub = append(aiSub, &mygo.MenuItem{
-			Label:    provider,
-			Type:     mygo.MenuItemCheckbox,
-			Checked:  cfg.AICLI == provider,
-			KeepOpen: true,
-			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-				ag.SetAICLI(provider)
-			},
-		})
-	}
-
-	// Recent Logs submenu
-	var logSub []*mygo.MenuItem
-	if len(st.Logs) == 0 {
-		logSub = append(logSub, &mygo.MenuItem{Label: "暂无日志", Disabled: true})
-	} else {
-		maxLogs := 15
-		if len(st.Logs) < maxLogs {
-			maxLogs = len(st.Logs)
-		}
-		for _, line := range st.Logs[:maxLogs] {
-			logSub = append(logSub, &mygo.MenuItem{
-				Label:    truncateStr(line, 70),
-				Disabled: true,
-			})
-		}
-		allLogs := strings.Join(st.Logs, "\n")
-		logSub = append(logSub, mygo.Separator(), &mygo.MenuItem{
-			Label: "📋 复制全部运行日志",
-			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-				mygo.Clipboard.WriteText(allLogs)
-			},
-		})
-	}
-
-	pauseLabel := "⏸ 暂停自动检测"
 	if st.Paused {
-		pauseLabel = "▶️ 恢复自动检测"
+		return th.Warning
 	}
-
-	// Processing policy submenu (toggleable without closing menu)
-	policySub := []*mygo.MenuItem{
-		{
-			Label:    "自动单人代码自检 (auto_self_review)",
-			Type:     mygo.MenuItemCheckbox,
-			Checked:  cfg.AutoSelfReview,
-			KeepOpen: true,
-			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-				ag.UpdatePolicy(func(c *config.Config) { c.AutoSelfReview = !c.AutoSelfReview })
-			},
-		},
-		{
-			Label:    "自动护盘跨人冲突检测 (auto_guard_check)",
-			Type:     mygo.MenuItemCheckbox,
-			Checked:  cfg.AutoGuardCheck,
-			KeepOpen: true,
-			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-				ag.UpdatePolicy(func(c *config.Config) { c.AutoGuardCheck = !c.AutoGuardCheck })
-			},
-		},
-		{
-			Label:    "L2 AI 语义/接口冲突分析 (auto_semantic_check)",
-			Type:     mygo.MenuItemCheckbox,
-			Checked:  cfg.AutoSemanticCheck,
-			KeepOpen: true,
-			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-				ag.UpdatePolicy(func(c *config.Config) { c.AutoSemanticCheck = !c.AutoSemanticCheck })
-			},
-		},
-		{
-			Label:    fmt.Sprintf("监听未提交 WIP 改动 (防抖 %ds)", cfg.WIPDebounceSec),
-			Type:     mygo.MenuItemCheckbox,
-			Checked:  cfg.EnableWIPWatch,
-			KeepOpen: true,
-			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-				ag.UpdatePolicy(func(c *config.Config) { c.EnableWIPWatch = !c.EnableWIPWatch })
-			},
-		},
-		{
-			Label:    "飞书群推送多人协调 (冲突 / 需拍板)",
-			Type:     mygo.MenuItemCheckbox,
-			Checked:  cfg.Feishu.Enabled,
-			KeepOpen: true,
-			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-				ag.UpdatePolicy(func(c *config.Config) { c.Feishu.Enabled = !c.Feishu.Enabled })
-			},
-		},
-		{
-			Label: "🔔 测试本机桌面通知",
-			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-				go sendDesktopNotification(&protocol.Notification{
-					ID:       "test-local",
-					Title:    "🔔 MeshBot 本机提醒正常",
-					Subtitle: "状态栏通知测试",
-					Body:     "单人自检与跨人冲突提醒都会在这里弹出",
-				})
-			},
-		},
-		{
-			Label: "📨 测试飞书群 Webhook 通知",
-			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-				go func() {
-					if err := ag.TestFeishu(ctx); err != nil {
-						mygo.Dialog.Error("飞书群通知测试失败", err.Error())
-					} else {
-						_ = mygo.NewNotification(mygo.NotificationOptions{
-							Title: "✅ 飞书群测试卡片已发送",
-							Body:  "请在飞书群中查收 MeshBot 卡片",
-						}).Show()
-					}
-				}()
-			},
-		},
-		mygo.Separator(),
-		{
-			Label:    fmt.Sprintf("并发上限: %d · 超时: %ds · Diff上限: %d字符", cfg.Concurrency, cfg.AITimeoutSec, cfg.MaxDiffChars),
-			Disabled: true,
-		},
-		{
-			Label: "📄 打开配置文件 (~/.mesh-bot/config.json)",
-			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-				_ = mygo.Shell.OpenPath(ag.ConfigPath())
-			},
-		},
+	for _, c := range latestConflictsPerPair(st.Conflicts) {
+		if c.Status == protocol.ConflictText || c.Status == protocol.ConflictSemantic || c.Status == protocol.ConflictBoth {
+			return th.Danger
+		}
 	}
+	return th.Success
+}
 
-	items = append(items,
-		&mygo.MenuItem{
-			Label: "🔍 立即自检并全员冲突检测",
-			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-				go func() {
-					ag.TriggerAllReviews(ctx)
-					_ = ag.TriggerCheckAll(ctx)
-				}()
-			},
-		},
-		&mygo.MenuItem{
-			Label:    pauseLabel,
-			KeepOpen: true,
-			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-				ag.SetPaused(!st.Paused)
-			},
-		},
-		&mygo.MenuItem{
-			Label:   "⚙️ 处理策略与过滤配置",
-			Submenu: policySub,
-		},
-		&mygo.MenuItem{
-			Label:   fmt.Sprintf("📁 监听项目 (%d/%d)", enabledRepos, len(cfg.Repos)),
-			Submenu: repoSub,
-		},
-		&mygo.MenuItem{
-			Label:   fmt.Sprintf("🧠 本地 AI CLI (%s → %s)", cfg.AICLI, ag.ResolvedAIProvider()),
-			Submenu: aiSub,
-		},
-		&mygo.MenuItem{
-			Label:   fmt.Sprintf("📜 最近运行日志 (%d)", len(st.Logs)),
-			Submenu: logSub,
-		},
-		&mygo.MenuItem{
-			Label: "📥 复用 koklam-pr-bot 的 AI 参数配置",
-			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-				go func() {
-					if _, err := ag.ImportFromKoklam(ctx, false); err != nil {
-						mygo.Dialog.Error("读取 koklam-pr-bot 配置失败", err.Error())
-					}
-				}()
-			},
-		},
-		&mygo.MenuItem{
-			Label: "📋 复制内网 Hub 连接地址",
-			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-				addr := cfg.HubURL
-				if cfg.EmbedHub {
-					addr = "http://" + guessLANAddress(cfg.HubListenAddr)
-				}
-				mygo.Clipboard.WriteText(addr)
-			},
-		},
-		mygo.Separator(),
-		&mygo.MenuItem{
-			Label: "退出 MeshBot",
-			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-				mygo.App.Quit()
-			},
-		},
-	)
+func statusLabel(st protocol.HubState) string {
+	if !st.Connected {
+		return "离线"
+	}
+	if st.Paused {
+		return "已暂停"
+	}
+	return "运行中"
+}
 
-	return mygo.NewMenu(items)
+func conflictStyle(th *ui.Theme, s protocol.ConflictStatus) (string, ui.Color) {
+	switch s {
+	case protocol.ConflictRunning:
+		return "检测中", th.Accent
+	case protocol.ConflictClean:
+		return "无冲突", th.Success
+	case protocol.ConflictText:
+		return "文本冲突", th.Danger
+	case protocol.ConflictSemantic:
+		return "语义冲突", th.Warning
+	case protocol.ConflictBoth:
+		return "双重冲突", th.Danger
+	default:
+		return "异常", th.TextMuted
+	}
+}
+
+func reviewStyle(th *ui.Theme, s protocol.ReviewStatus) (string, ui.Color) {
+	switch s {
+	case protocol.ReviewRunning:
+		return "审查中", th.Accent
+	case protocol.ReviewPass:
+		return "通过", th.Success
+	case protocol.ReviewWarn:
+		return "有建议", th.Warning
+	case protocol.ReviewIssues:
+		return "需修改", th.Danger
+	case protocol.ReviewNeedsDecision:
+		return "需拍板", ui.Hex("#AF52DE")
+	default:
+		return "异常", th.TextMuted
+	}
 }
 
 func latestConflictsPerPair(list []protocol.ConflictReport) []protocol.ConflictReport {
@@ -669,46 +805,22 @@ func latestConflictsPerPair(list []protocol.ConflictReport) []protocol.ConflictR
 	return out
 }
 
-func conflictBadge(s protocol.ConflictStatus) (string, string) {
-	switch s {
-	case protocol.ConflictRunning:
-		return "检测中", "#0A84FF"
-	case protocol.ConflictClean:
-		return "无冲突", "#34C759"
-	case protocol.ConflictText:
-		return "文本冲突", "#FF3B30"
-	case protocol.ConflictSemantic:
-		return "语义冲突", "#FF9500"
-	case protocol.ConflictBoth:
-		return "双重冲突", "#FF3B30"
-	default:
-		return "异常", "#8E8E93"
+func countEnabledRepos(repos []config.RepoConfig) int {
+	n := 0
+	for _, r := range repos {
+		if r.IsEnabled() {
+			n++
+		}
 	}
+	return n
 }
 
-func reviewBadge(s protocol.ReviewStatus) (string, string) {
-	switch s {
-	case protocol.ReviewRunning:
-		return "审查中", "#0A84FF"
-	case protocol.ReviewPass:
-		return "通过", "#34C759"
-	case protocol.ReviewWarn:
-		return "有建议", "#FF9500"
-	case protocol.ReviewIssues:
-		return "需修改", "#FF3B30"
-	case protocol.ReviewNeedsDecision:
-		return "需拍板", "#AF52DE"
-	default:
-		return "异常", "#8E8E93"
-	}
-}
-
-func truncateStr(s string, maxRunes int) string {
-	r := []rune(s)
+func truncatePath(p string, maxRunes int) string {
+	r := []rune(p)
 	if len(r) <= maxRunes {
-		return s
+		return p
 	}
-	return string(r[:maxRunes]) + "…"
+	return "…" + string(r[len(r)-maxRunes:])
 }
 
 func emptyOr(s, fallback string) string {
