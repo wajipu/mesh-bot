@@ -472,7 +472,8 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 		ctx, cancel = context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 	}
-	cmd := exec.CommandContext(ctx, "git", args...)
+	gitArgs := append([]string{"-c", "core.quotepath=false"}, args...)
+	cmd := exec.CommandContext(ctx, "git", gitArgs...)
 	cmd.Dir = dir
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
