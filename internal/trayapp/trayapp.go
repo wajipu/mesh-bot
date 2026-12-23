@@ -547,23 +547,27 @@ func (u *appUI) render(c *ui.Context) {
 			})
 		}
 
-		// ── Scrollable Body ─────────────────────────────────────
-		ui.Scroll(c).Grow(1).FillWidth().Children(func() {
-			ui.Column(c).FillWidth().Padding(12, 16, 14, 16).Gap(12).Children(func() {
-				switch u.activeTab {
-				case 0:
-					u.renderKanbanTab(c, th, st, cfg, conflicts, cardBg, cardBorder, subtleBg)
-				case 1:
-					u.renderProjectsTab(c, th, st, cfg, cardBg, cardBorder, subtleBg)
-				case 2:
-					u.renderIssuesTab(c, th, cfg, cardBg, cardBorder, subtleBg)
-				case 3:
-					u.renderLogsTab(c, th, st, cardBg, cardBorder, subtleBg)
-				case 4:
-					u.renderSettingsTab(c, th, cfg, cardBg, cardBorder)
-				}
+		// ── Body (Kanban uses fixed toolbar + independent per-column scrolling; other tabs scroll vertically) ──
+		if u.activeTab == 0 {
+			ui.Column(c).Grow(1).FillWidth().Padding(10, 16, 12, 16).Gap(10).Children(func() {
+				u.renderKanbanTab(c, th, st, cfg, conflicts, cardBg, cardBorder, subtleBg)
 			})
-		})
+		} else {
+			ui.Scroll(c).Grow(1).FillWidth().Children(func() {
+				ui.Column(c).FillWidth().Padding(12, 16, 14, 16).Gap(12).Children(func() {
+					switch u.activeTab {
+					case 1:
+						u.renderProjectsTab(c, th, st, cfg, cardBg, cardBorder, subtleBg)
+					case 2:
+						u.renderIssuesTab(c, th, cfg, cardBg, cardBorder, subtleBg)
+					case 3:
+						u.renderLogsTab(c, th, st, cardBg, cardBorder, subtleBg)
+					case 4:
+						u.renderSettingsTab(c, th, cfg, cardBg, cardBorder)
+					}
+				})
+			})
+		}
 
 		// ── Footer ──────────────────────────────────────────────
 		ui.Divider(c)
@@ -1083,12 +1087,12 @@ func (u *appUI) renderKanbanTab(c *ui.Context, th *ui.Theme, st protocol.HubStat
 	}
 	todoCards = append(blockedFirst, normalTodo...)
 
-	// 3-Column Trello-style Kanban Board
+	// 3-Column Trello-style Kanban Board (each column fills height & scrolls independently)
 	colBg := ui.RGBA(255, 255, 255, 0.03)
 	if !th.Dark {
 		colBg = ui.RGBA(0, 0, 0, 0.035)
 	}
-	ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Start).Children(func() {
+	ui.Row(c).Grow(1).FillWidth().Gap(10).Children(func() {
 		u.renderKanbanColumn(c, th, "待处理", th.Danger, todoCards, colBg, cardBg, cardBorder, subtleBg, "风平浪静，暂无待处理任务")
 		u.renderKanbanColumn(c, th, "执行中", th.Accent, doingCards, colBg, cardBg, cardBorder, subtleBg, "空闲待命中")
 		u.renderKanbanColumn(c, th, "已通过", th.Success, doneCards, colBg, cardBg, cardBorder, subtleBg, "全部通过的任务会归档于此")
@@ -1096,7 +1100,7 @@ func (u *appUI) renderKanbanTab(c *ui.Context, th *ui.Theme, st protocol.HubStat
 }
 
 func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, dotColor ui.Color, cards []*taskCard, colBg, cardBg, cardBorder, subtleBg ui.Color, emptyText string) {
-	ui.Column(c).Grow(1).Padding(8).Radius(10).Background(colBg).Border(1, cardBorder).Gap(8).Children(func() {
+	ui.Column(c).Grow(1).FillHeight().Padding(8).Radius(10).Background(colBg).Border(1, cardBorder).Gap(8).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Padding(0, 2).Children(func() {
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 				ui.Box(c).Size(7, 7).Radius(4).Background(dotColor)
@@ -1112,11 +1116,13 @@ func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, do
 			return
 		}
 
-		maxCards := 6
+		maxCards := 12
 		if len(cards) < maxCards {
 			maxCards = len(cards)
 		}
-		for _, tc := range cards[:maxCards] {
+		ui.Scroll(c).Grow(1).FillWidth().Children(func() {
+			ui.Column(c).FillWidth().Gap(8).Children(func() {
+				for _, tc := range cards[:maxCards] {
 			card := tc
 			blocked := isBlockedStatus(card.issueStatus)
 			thisBorder := cardBorder
@@ -1348,6 +1354,8 @@ func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, do
 				}
 			})
 		}
+			})
+		})
 	})
 }
 
