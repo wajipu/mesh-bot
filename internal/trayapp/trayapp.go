@@ -53,6 +53,7 @@ type appUI struct {
 	yxIssuesLoad     bool
 	yxIssuesErr      string
 	yxIssues         []yunxiao.WorkItem
+	yxIssuesShowAll  bool
 	yxStageIssues    []yunxiao.WorkItem
 	yxBoardSyncing   bool
 	identity         agent.UserIdentity
@@ -1909,27 +1910,58 @@ func (u *appUI) renderIssuesTab(c *ui.Context, th *ui.Theme, cfg config.Config, 
 	loading := u.yxIssuesLoad
 	iErr := u.yxIssuesErr
 	items := append([]yunxiao.WorkItem(nil), u.yxIssues...)
+	showAll := u.yxIssuesShowAll
 	u.mu.RUnlock()
 
-	if !loading && len(items) == 0 && iErr == "" && u.ag.YunxiaoAvailable() {
-		go u.loadYunxiaoIssues(u.yxIssuesSearch)
+	activeStage := u.ag.StageFilter()
+	effectiveQuery := func() string {
+		if q := strings.TrimSpace(u.yxIssuesSearch); q != "" {
+			return q
+		}
+		if !u.yxIssuesShowAll {
+			return activeStage
+		}
+		return ""
 	}
 
-	ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-		inp := ui.TextInput(c, &u.yxIssuesSearch).Placeholder("搜索云效工作项 / 缺陷 / 需求标题...").Grow(1)
+	if !loading && len(items) == 0 && iErr == "" && u.ag.YunxiaoAvailable() {
+		go u.loadYunxiaoIssues(effectiveQuery())
+	}
+
+	// Build linked issue -> repo name lookup
+	linkedRepos := make(map[string]string)
+	for _, r := range cfg.Repos {
+		if r.LinkedIssueKey != "" {
+			linkedRepos[r.LinkedIssueKey] = emptyOr(r.Name, r.Path)
+		}
+	}
+
+	ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+		inp := ui.TextInput(c, &u.yxIssuesSearch).Placeholder("在当前编号下搜索，或输入关键词...").Grow(1)
 		if inp.Submitted() {
-			go u.loadYunxiaoIssues(u.yxIssuesSearch)
+			go u.loadYunxiaoIssues(effectiveQuery())
 		}
 		if ui.Button(c, "搜索").Clicked() {
-			go u.loadYunxiaoIssues(u.yxIssuesSearch)
+			go u.loadYunxiaoIssues(effectiveQuery())
+		}
+		scopeBtn := "仅 " + activeStage
+		if showAll {
+			scopeBtn = "全部工单"
+		}
+		if ui.Button(c, scopeBtn).Clicked() {
+			u.mu.Lock()
+			u.yxIssuesShowAll = !u.yxIssuesShowAll
+			u.yxIssues = nil
+			u.mu.Unlock()
+			go u.loadYunxiaoIssues(effectiveQuery())
 		}
 		if ui.Button(c, "刷新").Clicked() {
-			go u.loadYunxiaoIssues(u.yxIssuesSearch)
+			go u.loadYunxiaoIssues(effectiveQuery())
 		}
 	})
 
 	if loading {
-		u.emptyCard(c, th, subtleBg, cardBorder, "正在通过 aliyun CLI 拉取云效工作项...", "需求 · 任务 · 缺陷")
+		u.emptyCard(c, th, subtleBg, cardBorder, "正在通过 aliyun CLI 拉取云效工作项...", "过滤编号: "+emptyOr(effectiveQuery(), "全部"))
 		return
 	}
 	if iErr != "" {
@@ -1937,7 +1969,7 @@ func (u *appUI) renderIssuesTab(c *ui.Context, th *ui.Theme, cfg config.Config, 
 		return
 	}
 	if len(items) == 0 {
-		u.emptyCard(c, th, subtleBg, cardBorder, "暂无匹配的云效工作项", "可输入关键词搜索，或确认 aliyun devops 已登录")
+		u.emptyCard(c, th, subtleBg, cardBorder, fmt.Sprintf("当前编号「%s」下暂无云效工单", activeStage), "可用 MCP mesh_create_issue 创建专属任务，或点右上角切换「全部工单」")
 		return
 	}
 
@@ -1953,6 +1985,7 @@ func (u *appUI) renderIssuesTab(c *ui.Context, th *ui.Theme, cfg config.Config, 
 			typeLabel := emptyOr(item.WorkitemType.Name, item.CategoryID)
 			statusLabel := emptyOr(item.Status.DisplayName, item.Status.Name)
 			assignee := emptyOr(item.AssignedTo.Name, "未分配")
+			linkedRepo := linkedRepos[item.SerialNumber]
 
 			ui.Column(c).FillWidth().Padding(9, 12).Radius(9).Background(cardBg).Border(1, cardBorder).Gap(5).Children(func() {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
@@ -1962,18 +1995,32 @@ func (u *appUI) renderIssuesTab(c *ui.Context, th *ui.Theme, cfg config.Config, 
 						if statusLabel != "" {
 							u.pill(c, statusLabel, th.TextMuted, th.Dark)
 						}
+						if linkedRepo != "" {
+							u.pill(c, "已关联 "+linkedRepo, th.Success, th.Dark)
+						}
 					})
 					ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 						ui.Box(c).Size(20, 20).Radius(10).Background(peerAvatarColor(assignee)).Center().Children(func() {
 							ui.Text(c, peerInitial(assignee)).FontSize(9.5).Bold().TextColor(ui.Hex("#FFFFFF"))
 						})
 						ui.Text(c, assignee).FontSize(11).TextColor(th.TextMuted)
-						if ui.Button(c, "关联到看板").Clicked() {
-							if err := u.ag.LinkIssueToRepo("", item); err != nil {
-								u.showToast(err.Error())
-							} else {
-								u.activeTab = 0
-								u.showToast("已将 " + item.SerialNumber + " 关联为看板任务卡")
+						if linkedRepo != "" {
+							iKey := item.SerialNumber
+							if ui.Button(c, "取消关联").Clicked() {
+								if err := u.ag.UnlinkIssueFromRepo(iKey); err != nil {
+									u.showToast(err.Error())
+								} else {
+									u.showToast("已取消关联 " + iKey)
+								}
+							}
+						} else {
+							if ui.Button(c, "关联到看板").Clicked() {
+								if err := u.ag.LinkIssueToRepo("", item); err != nil {
+									u.showToast(err.Error())
+								} else {
+									u.activeTab = 0
+									u.showToast("已将 " + item.SerialNumber + " 关联为看板任务卡")
+								}
 							}
 						}
 						if item.WebURL != "" {
@@ -2028,8 +2075,11 @@ func (u *appUI) renderSettingsTab(c *ui.Context, th *ui.Theme, cfg config.Config
 	saveStageCode := func() {
 		u.ag.SetStageFilter(u.stageFilterDraft)
 		u.stageFilterDraft = u.ag.StageFilter()
+		u.mu.Lock()
+		u.yxIssues = nil
+		u.mu.Unlock()
 		go u.syncIdentityAndIssues()
-		u.showToast("已保存全局项目编号「" + u.stageFilterDraft + "」并刷新看板")
+		u.showToast("已保存全局项目编号「" + u.stageFilterDraft + "」并刷新看板与工单")
 	}
 
 	u.sectionHeader(c, th, "全局项目编号（看板隔离过滤）", "", nil)
