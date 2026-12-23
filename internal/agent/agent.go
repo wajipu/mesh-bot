@@ -1,0 +1,1103 @@
+package agent
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"mesh-bot/internal/ai"
+	"mesh-bot/internal/config"
+	"mesh-bot/internal/gitops"
+	"mesh-bot/internal/hub"
+	"mesh-bot/internal/protocol"
+)
+
+const maxLogLines = 80
+
+// UpdateHandler is called whenever hub state changes or a user-facing notification is emitted.
+type UpdateHandler func(state protocol.HubState, notif *protocol.Notification)
+
+// Agent is the per-developer daemon that watches local repos, runs self-reviews with the
+// developer's own AI CLI, guards local code against teammates' incoming changes, and syncs with Hub.
+type Agent struct {
+	mu           sync.RWMutex
+	cfg          *config.Config
+	cfgPath      string
+	runner       *ai.Runner
+	sem          chan struct{}
+	embeddedHub  *hub.Hub
+	localServer  *http.Server
+	httpClient   *http.Client
+	state        protocol.HubState
+	logs         []string
+	lastFP       map[string]string
+	pendingFP    map[string]string
+	pendingSince map[string]time.Time
+	repoIDToPath map[string]string
+	onUpdate     UpdateHandler
+	cancel       context.CancelFunc
+}
+
+func runnerFromConfig(cfg *config.Config) *ai.Runner {
+	return ai.NewRunner(ai.Options{
+		Provider:        cfg.AICLI,
+		Fallback:        cfg.FallbackAgent,
+		Model:           cfg.ReviewModel,
+		ReasoningEffort: cfg.ReasoningEffort,
+		BinOverrides:    cfg.AIBins,
+		CustomAgents:    cfg.CustomAgents,
+		TimeoutSec:      cfg.AITimeoutSec,
+		MaxDiffChars:    cfg.MaxDiffChars,
+	})
+}
+
+// New creates a new Agent from config.
+func New(cfg *config.Config, cfgPath string) *Agent {
+	conc := cfg.Concurrency
+	if conc <= 0 {
+		conc = 3
+	}
+	return &Agent{
+		cfg:          cfg,
+		cfgPath:      cfgPath,
+		runner:       runnerFromConfig(cfg),
+		sem:          make(chan struct{}, conc),
+		httpClient:   &http.Client{Timeout: 15 * time.Second},
+		lastFP:       make(map[string]string),
+		pendingFP:    make(map[string]string),
+		pendingSince: make(map[string]time.Time),
+		repoIDToPath: make(map[string]string),
+		state: protocol.HubState{
+			HubURL:    cfg.HubURL,
+			Connected: false,
+			Paused:    cfg.Paused,
+		},
+	}
+}
+
+// SetUpdateHandler registers a callback for UI (MyGo status bar) refresh and notifications.
+func (a *Agent) SetUpdateHandler(fn UpdateHandler) {
+	a.mu.Lock()
+	a.onUpdate = fn
+	a.mu.Unlock()
+}
+
+// Config returns a copy of current configuration.
+func (a *Agent) Config() config.Config {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return *a.cfg
+}
+
+// State returns a snapshot of current known HubState including local logs and paused flag.
+func (a *Agent) State() protocol.HubState {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	st := a.state
+	st.Paused = a.cfg.Paused
+	st.Logs = append([]string(nil), a.logs...)
+	return st
+}
+
+// ResolvedAIProvider returns the active local AI CLI name.
+func (a *Agent) ResolvedAIProvider() string {
+	a.mu.RLock()
+	r := a.runner
+	a.mu.RUnlock()
+	return r.ResolvedProvider()
+}
+
+// ConfigPath returns the config file path used by this agent.
+func (a *Agent) ConfigPath() string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.cfgPath == "" {
+		return config.DefaultPath()
+	}
+	return a.cfgPath
+}
+
+// UpdatePolicy mutates processing policy fields safely and persists config.
+func (a *Agent) UpdatePolicy(fn func(cfg *config.Config)) {
+	a.mu.Lock()
+	fn(a.cfg)
+	a.runner = runnerFromConfig(a.cfg)
+	cfgCopy := *a.cfg
+	cfgPath := a.cfgPath
+	a.mu.Unlock()
+
+	if cfgPath != "" {
+		_ = config.Save(cfgPath, &cfgCopy)
+	}
+	a.notifyUI(nil)
+}
+
+// SetPaused pauses or resumes automatic commit/WIP detection.
+func (a *Agent) SetPaused(paused bool) {
+	a.mu.Lock()
+	a.cfg.Paused = paused
+	a.state.Paused = paused
+	cfgCopy := *a.cfg
+	cfgPath := a.cfgPath
+	a.mu.Unlock()
+
+	if cfgPath != "" {
+		_ = config.Save(cfgPath, &cfgCopy)
+	}
+	if paused {
+		a.addLog("⏸ 已暂停自动代码自检与 WIP 监听")
+	} else {
+		a.addLog("▶️ 已恢复自动代码自检与 WIP 监听")
+	}
+	a.notifyUI(nil)
+}
+
+func (a *Agent) addLog(format string, args ...any) {
+	line := fmt.Sprintf("[%s] %s", time.Now().Format("15:04:05"), fmt.Sprintf(format, args...))
+	log.Print(line)
+	a.mu.Lock()
+	a.logs = append([]string{line}, a.logs...)
+	if len(a.logs) > maxLogLines {
+		a.logs = a.logs[:maxLogLines]
+	}
+	a.mu.Unlock()
+}
+
+func (a *Agent) notifyUI(notif *protocol.Notification) {
+	a.mu.RLock()
+	st := a.state
+	st.Paused = a.cfg.Paused
+	st.Logs = append([]string(nil), a.logs...)
+	cb := a.onUpdate
+	a.mu.RUnlock()
+	if cb != nil {
+		cb(st, notif)
+	}
+}
+
+// Start launches the optional embedded Hub, local control HTTP API, Hub SSE client, and repo watcher.
+func (a *Agent) Start(parentCtx context.Context) error {
+	ctx, cancel := context.WithCancel(parentCtx)
+	a.mu.Lock()
+	a.cancel = cancel
+	cfg := *a.cfg
+	a.mu.Unlock()
+
+	if cfg.EmbedHub {
+		h := hub.New()
+		bound, err := h.Start(cfg.HubListenAddr)
+		if err != nil {
+			a.addLog("内嵌 Hub 启动失败 (%s): %v", cfg.HubListenAddr, err)
+		} else {
+			a.mu.Lock()
+			a.embeddedHub = h
+			a.mu.Unlock()
+			a.addLog("内嵌 Hub 已启动: %s", bound)
+		}
+	}
+
+	if cfg.LocalAPIAddr != "" {
+		if err := a.startLocalAPI(cfg.LocalAPIAddr); err != nil {
+			a.addLog("本机控制 API 监听失败 (%s): %v", cfg.LocalAPIAddr, err)
+		}
+	}
+
+	a.loadHistory()
+	a.addLog("Bot 已就绪 (节点=%s, AI=%s, Hub=%s)", cfg.DisplayName, a.ResolvedAIProvider(), cfg.HubURL)
+	a.refreshRepoIndex(ctx)
+	go a.sseLoop(ctx)
+	go a.watchLoop(ctx)
+	return nil
+}
+
+// Stop shuts down the agent cleanly.
+func (a *Agent) Stop() {
+	a.mu.Lock()
+	cancel := a.cancel
+	srv := a.localServer
+	eh := a.embeddedHub
+	a.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer shutdownCancel()
+	if srv != nil {
+		_ = srv.Shutdown(shutdownCtx)
+	}
+	if eh != nil {
+		_ = eh.Shutdown(shutdownCtx)
+	}
+}
+
+// AddRepo adds a local git repo to watch, installs post-commit hook, saves config, and triggers initial sync.
+func (a *Agent) AddRepo(ctx context.Context, repoPath string, installHook bool) (*config.RepoConfig, error) {
+	absPath, err := filepath.Abs(repoPath)
+	if err != nil {
+		return nil, err
+	}
+	repoID, repoName, err := gitops.DetectRepoID(ctx, absPath)
+	if err != nil {
+		return nil, err
+	}
+
+	a.mu.Lock()
+	for _, r := range a.cfg.Repos {
+		if r.Path == absPath {
+			a.mu.Unlock()
+			return &r, nil
+		}
+	}
+	rc := config.RepoConfig{
+		Path:   absPath,
+		RepoID: repoID,
+		Name:   repoName,
+	}
+	a.cfg.Repos = append(a.cfg.Repos, rc)
+	a.repoIDToPath[repoID] = absPath
+	localAddr := a.cfg.LocalAPIAddr
+	cfgCopy := *a.cfg
+	cfgPath := a.cfgPath
+	a.mu.Unlock()
+
+	if installHook && localAddr != "" {
+		_ = gitops.InstallPostCommitHook(absPath, localAddr)
+	}
+	if cfgPath != "" {
+		_ = config.Save(cfgPath, &cfgCopy)
+	}
+
+	a.addLog("已添加监听仓库: %s (%s)", repoName, repoID)
+	go a.sendHeartbeat(ctx)
+	go a.ScanAndPublishRepo(ctx, rc, true)
+	return &rc, nil
+}
+
+// RemoveRepo removes a watched repository by path.
+func (a *Agent) RemoveRepo(repoPath string) {
+	a.mu.Lock()
+	var next []config.RepoConfig
+	for _, r := range a.cfg.Repos {
+		if r.Path != repoPath {
+			next = append(next, r)
+		}
+	}
+	a.cfg.Repos = next
+	cfgCopy := *a.cfg
+	cfgPath := a.cfgPath
+	a.mu.Unlock()
+
+	if cfgPath != "" {
+		_ = config.Save(cfgPath, &cfgCopy)
+	}
+	a.addLog("已移除监听仓库: %s", repoPath)
+	go a.sendHeartbeat(context.Background())
+}
+
+// ImportFromKoklam imports AI CLI, model/effort, binary paths, and optionally repos from ~/.koklam-pr-bot/config.json.
+func (a *Agent) ImportFromKoklam(ctx context.Context, includeRepos bool) (*config.KoklamImportResult, error) {
+	a.mu.Lock()
+	res, err := config.ImportFromKoklamBot(a.cfg, "", includeRepos)
+	if err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	a.runner = runnerFromConfig(a.cfg)
+	cfgCopy := *a.cfg
+	cfgPath := a.cfgPath
+	localAddr := a.cfg.LocalAPIAddr
+	a.mu.Unlock()
+
+	if cfgPath != "" {
+		_ = config.Save(cfgPath, &cfgCopy)
+	}
+	if includeRepos && localAddr != "" {
+		for _, r := range cfgCopy.Repos {
+			_ = gitops.InstallPostCommitHook(r.Path, localAddr)
+		}
+	}
+	a.refreshRepoIndex(ctx)
+	a.addLog("📥 已从 koklam-pr-bot 导入配置: AI=%s, Model=%s, 新增仓库=%d", res.AIProvider, res.ReviewModel, len(res.ImportedRepos))
+	go a.sendHeartbeat(ctx)
+	a.notifyUI(&protocol.Notification{
+		ID:        newID("notif"),
+		Level:     "info",
+		Title:     "📥 已同步 koklam-pr-bot 配置",
+		Subtitle:  fmt.Sprintf("AI: %s · Model: %s", res.AIProvider, res.ReviewModel),
+		Body:      fmt.Sprintf("导入 %d 个二进制路径、%d 个本地仓库", len(res.ImportedBins), len(res.ImportedRepos)),
+		CreatedAt: time.Now().UTC(),
+	})
+	return res, nil
+}
+
+// SetAICLI updates the configured AI CLI provider and saves config.
+func (a *Agent) SetAICLI(provider string) {
+	a.mu.Lock()
+	a.cfg.AICLI = provider
+	a.runner = runnerFromConfig(a.cfg)
+	cfgCopy := *a.cfg
+	cfgPath := a.cfgPath
+	a.mu.Unlock()
+
+	if cfgPath != "" {
+		_ = config.Save(cfgPath, &cfgCopy)
+	}
+	a.addLog("已切换本地 AI CLI: %s (实际解析: %s)", provider, a.ResolvedAIProvider())
+	go a.sendHeartbeat(context.Background())
+	a.notifyUI(nil)
+}
+
+// TriggerAllReviews forces a fresh scan, self-review, and cross-peer conflict broadcast on all watched repos.
+func (a *Agent) TriggerAllReviews(ctx context.Context) {
+	a.mu.RLock()
+	repos := append([]config.RepoConfig(nil), a.cfg.Repos...)
+	a.mu.RUnlock()
+
+	a.addLog("手动触发全量自检与跨人冲突检测（%d 个仓库）", len(repos))
+	for _, r := range repos {
+		go a.ScanAndPublishRepo(ctx, r, true)
+	}
+}
+
+// TriggerCheckAll asks Hub to re-broadcast all latest snapshots across peers.
+func (a *Agent) TriggerCheckAll(ctx context.Context) error {
+	hubURL := a.hubURL()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, hubURL+"/api/v1/check-all", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := a.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	return nil
+}
+
+// ScanAndPublishRepo inspects a local repo, publishes its ChangeSnapshot to Hub, runs
+// local self-review (Developer A's Bot), and runs offline fallback conflict checks if needed.
+func (a *Agent) ScanAndPublishRepo(ctx context.Context, rc config.RepoConfig, force bool) {
+	a.mu.RLock()
+	paused := a.cfg.Paused
+	ignoreBranches := append([]string(nil), a.cfg.IgnoreBranchPrefixes...)
+	ignoreGlobs := append([]string(nil), a.cfg.IgnoreFileGlobs...)
+	wipDebounce := time.Duration(a.cfg.WIPDebounceSec) * time.Second
+	autoSelfReview := a.cfg.AutoSelfReview
+	a.mu.RUnlock()
+	if paused && !force {
+		return
+	}
+
+	state, err := gitops.InspectRepo(ctx, rc.Path, rc.RepoID, rc.Name)
+	if err != nil {
+		a.addLog("扫描仓库 %s 失败: %v", rc.Path, err)
+		return
+	}
+
+	if !force && isIgnoredBranch(state.Branch, ignoreBranches) {
+		return
+	}
+	if !force && len(state.ChangedFiles) > 0 && allFilesIgnored(state.ChangedFiles, ignoreGlobs) {
+		return
+	}
+
+	a.mu.Lock()
+	a.repoIDToPath[state.RepoID] = state.RepoPath
+	prevFP := a.lastFP[state.RepoPath]
+	if !force && prevFP == state.Fingerprint {
+		delete(a.pendingFP, state.RepoPath)
+		delete(a.pendingSince, state.RepoPath)
+		a.mu.Unlock()
+		return
+	}
+	// Debounce uncommitted WIP edits so rapid typing/saving does not spam AI
+	if !force && state.IsDirty && wipDebounce > 0 {
+		if a.pendingFP[state.RepoPath] != state.Fingerprint {
+			a.pendingFP[state.RepoPath] = state.Fingerprint
+			a.pendingSince[state.RepoPath] = time.Now()
+			a.mu.Unlock()
+			return
+		}
+		if time.Since(a.pendingSince[state.RepoPath]) < wipDebounce {
+			a.mu.Unlock()
+			return
+		}
+	}
+	delete(a.pendingFP, state.RepoPath)
+	delete(a.pendingSince, state.RepoPath)
+	a.lastFP[state.RepoPath] = state.Fingerprint
+	peerID := a.cfg.PeerID
+	displayName := a.cfg.DisplayName
+	a.mu.Unlock()
+
+	snap := protocol.ChangeSnapshot{
+		SnapshotID:    newID("snap"),
+		PeerID:        peerID,
+		DisplayName:   displayName,
+		RepoID:        state.RepoID,
+		RepoName:      state.RepoName,
+		Branch:        state.Branch,
+		BaseCommit:    state.BaseCommit,
+		HeadCommit:    state.HeadCommit,
+		IsWIP:         state.IsDirty,
+		CommitMessage: state.CommitMessage,
+		ChangedFiles:  state.ChangedFiles,
+		Diff:          state.Diff,
+		Fingerprint:   state.Fingerprint,
+		CreatedAt:     time.Now().UTC(),
+	}
+
+	a.addLog("检测到变更 %s @ %s (%d 文件, WIP=%v)，开始广播与自检", state.RepoName, state.Branch, len(state.ChangedFiles), state.IsDirty)
+	a.sendHeartbeat(ctx)
+
+	pubResp, err := a.publishSnapshot(ctx, snap)
+	if err != nil {
+		a.addLog("广播快照到 Hub 失败: %v", err)
+	} else if pubResp.NotifiedPeers > 0 {
+		a.addLog("已通知 %d 位在线队友的护盘 Bot 对比冲突", pubResp.NotifiedPeers)
+	}
+
+	if (force || autoSelfReview) && strings.TrimSpace(snap.Diff) != "" {
+		go a.runSelfReview(ctx, state.RepoPath, snap)
+	}
+
+	if pubResp != nil {
+		for _, offlineSnap := range pubResp.OfflineSnapshots {
+			go a.runOfflineFallbackCheck(ctx, state, snap, offlineSnap)
+		}
+	}
+}
+
+func (a *Agent) runSelfReview(ctx context.Context, repoPath string, snap protocol.ChangeSnapshot) {
+	a.sem <- struct{}{}
+	defer func() { <-a.sem }()
+
+	reportID := newID("rev")
+	start := time.Now()
+	prov := a.ResolvedAIProvider()
+
+	running := protocol.ReviewReport{
+		ReportID:    reportID,
+		SnapshotID:  snap.SnapshotID,
+		PeerID:      snap.PeerID,
+		DisplayName: snap.DisplayName,
+		RepoID:      snap.RepoID,
+		RepoName:    snap.RepoName,
+		Branch:      snap.Branch,
+		HeadCommit:  snap.HeadCommit,
+		IsWIP:       snap.IsWIP,
+		Status:      protocol.ReviewRunning,
+		Stage:       fmt.Sprintf("调用 %s 审查中...", prov),
+		Summary:     fmt.Sprintf("%s 的 Bot (%s) 正在审查 %d 个改动文件...", snap.DisplayName, prov, len(snap.ChangedFiles)),
+		Provider:    prov,
+		CreatedAt:   time.Now().UTC(),
+	}
+	_ = a.postJSON(ctx, a.hubURL()+"/api/v1/reviews", running)
+
+	a.mu.RLock()
+	runner := a.runner
+	a.mu.RUnlock()
+
+	res, usedProv, err := runner.SelfReview(ctx, repoPath, snap)
+	final := running
+	final.Provider = usedProv
+	final.DurationMs = time.Since(start).Milliseconds()
+	final.Stage = "已完成"
+	if err != nil {
+		final.Status = protocol.ReviewError
+		final.Summary = fmt.Sprintf("自检失败: %v", err)
+		a.addLog("❌ 自检失败 %s @ %s: %v", snap.RepoName, snap.Branch, err)
+	} else {
+		final.Status = res.Status
+		final.Summary = res.Summary
+		final.Findings = res.Findings
+		final.FixPrompt = res.FixPrompt
+		a.addLog("🤖 自检完成 %s @ %s [%s] (耗时 %.1fs): %s", snap.RepoName, snap.Branch, final.Status, float64(final.DurationMs)/1000, final.Summary)
+	}
+	_ = a.postJSON(ctx, a.hubURL()+"/api/v1/reviews", final)
+
+	switch final.Status {
+	case protocol.ReviewIssues:
+		a.notifyUI(&protocol.Notification{
+			ID:        newID("notif"),
+			Level:     "error",
+			Title:     fmt.Sprintf("🔧 自检发现需修复问题 [%s]", snap.RepoName),
+			Subtitle:  fmt.Sprintf("%s · %d 项问题 (%s)", snap.Branch, len(final.Findings), usedProv),
+			Body:      final.Summary,
+			CreatedAt: time.Now().UTC(),
+		})
+	case protocol.ReviewNeedsDecision:
+		a.notifyUI(&protocol.Notification{
+			ID:        newID("notif"),
+			Level:     "warn",
+			Title:     fmt.Sprintf("🤔 自检需确认/拍板 [%s]", snap.RepoName),
+			Subtitle:  fmt.Sprintf("%s · 涉及契约或业务取舍", snap.Branch),
+			Body:      final.Summary,
+			CreatedAt: time.Now().UTC(),
+		})
+	case protocol.ReviewWarn:
+		a.notifyUI(&protocol.Notification{
+			ID:        newID("notif"),
+			Level:     "warn",
+			Title:     fmt.Sprintf("💡 自检有优化建议 [%s]", snap.RepoName),
+			Subtitle:  fmt.Sprintf("%s · %d 条建议", snap.Branch, len(final.Findings)),
+			Body:      final.Summary,
+			CreatedAt: time.Now().UTC(),
+		})
+	}
+}
+
+func (a *Agent) handleIncomingSnapshot(ctx context.Context, incoming protocol.ChangeSnapshot) {
+	a.mu.RLock()
+	selfID := a.cfg.PeerID
+	selfName := a.cfg.DisplayName
+	localPath, ok := a.repoIDToPath[incoming.RepoID]
+	runner := a.runner
+	autoGuard := a.cfg.AutoGuardCheck
+	autoSemantic := a.cfg.AutoSemanticCheck
+	a.mu.RUnlock()
+
+	if !autoGuard || incoming.PeerID == selfID || !ok || localPath == "" {
+		return
+	}
+
+	a.sem <- struct{}{}
+	defer func() { <-a.sem }()
+
+	localState, err := gitops.InspectRepo(ctx, localPath, incoming.RepoID, "")
+	if err != nil {
+		a.addLog("护盘扫描本地仓库 %s 失败: %v", localPath, err)
+		return
+	}
+
+	reportID := newID("conf")
+	start := time.Now()
+	prov := runner.ResolvedProvider()
+
+	running := protocol.ConflictReport{
+		ReportID:         reportID,
+		SourcePeerID:     incoming.PeerID,
+		SourceName:       incoming.DisplayName,
+		SourceBranch:     incoming.Branch,
+		SourceSnapshotID: incoming.SnapshotID,
+		TargetPeerID:     selfID,
+		TargetName:       selfName,
+		TargetBranch:     localState.Branch,
+		CheckerPeerID:    selfID,
+		RepoID:           incoming.RepoID,
+		RepoName:         localState.RepoName,
+		Status:           protocol.ConflictRunning,
+		Stage:            "L1 零侵入文本预检中...",
+		Summary:          fmt.Sprintf("%s 的 Bot 正在对比 %s 的改动...", selfName, incoming.DisplayName),
+		Provider:         prov,
+		CreatedAt:        time.Now().UTC(),
+	}
+	_ = a.postJSON(ctx, a.hubURL()+"/api/v1/conflicts", running)
+
+	// L1: Zero-pollution textual conflict detection
+	textConflicts, textErr := gitops.CheckTextConflicts(ctx, localPath, localState, incoming)
+
+	// L2: AI semantic / interface conflict detection (respects auto_semantic_check)
+	var semRes *ai.SemanticConflictResult
+	var usedProv string
+	var semErr error
+	if autoSemantic && strings.TrimSpace(localState.Diff) != "" && strings.TrimSpace(incoming.Diff) != "" {
+		running.Stage = fmt.Sprintf("调用 %s 进行 L2 语义冲突分析...", prov)
+		_ = a.postJSON(ctx, a.hubURL()+"/api/v1/conflicts", running)
+		semRes, usedProv, semErr = runner.CheckSemanticConflict(
+			ctx, localPath, incoming, localState.Branch, localState.Diff, localState.ChangedFiles, textConflicts,
+		)
+	}
+
+	final := running
+	final.DurationMs = time.Since(start).Milliseconds()
+	final.Stage = "已完成"
+	if usedProv != "" {
+		final.Provider = usedProv
+	}
+	final.TextConflicts = textConflicts
+	if semRes != nil {
+		final.SemanticConflicts = semRes.Conflicts
+		final.FixPrompt = semRes.FixPrompt
+	}
+
+	hasText := len(textConflicts) > 0
+	hasSem := semRes != nil && semRes.HasConflict
+
+	switch {
+	case hasText && hasSem:
+		final.Status = protocol.ConflictBoth
+		final.Summary = fmt.Sprintf("检测到 %d 处文本冲突 + %d 处语义冲突：%s", len(textConflicts), len(semRes.Conflicts), semRes.Summary)
+	case hasText:
+		final.Status = protocol.ConflictText
+		final.Summary = fmt.Sprintf("检测到 %d 处文本合并冲突（%s）", len(textConflicts), textConflicts[0].File)
+		if final.FixPrompt == "" {
+			final.FixPrompt = fmt.Sprintf("同事 %s 在分支 %s 修改了 %s，与我本地分支 %s 存在文本冲突，请帮我分析冲突并给出合并方案。",
+				incoming.DisplayName, incoming.Branch, textConflicts[0].File, localState.Branch)
+		}
+	case hasSem:
+		final.Status = protocol.ConflictSemantic
+		final.Summary = semRes.Summary
+	case textErr != nil && semErr != nil:
+		final.Status = protocol.ConflictError
+		final.Summary = fmt.Sprintf("冲突检测失败: %v / %v", textErr, semErr)
+	default:
+		final.Status = protocol.ConflictClean
+		final.Summary = fmt.Sprintf("与 %s (%s) 对比无冲突", incoming.DisplayName, incoming.Branch)
+	}
+
+	a.addLog("🛡️ 护盘完成 %s ↔ %s [%s] (耗时 %.1fs): %s", incoming.DisplayName, selfName, final.Status, float64(final.DurationMs)/1000, final.Summary)
+	_ = a.postJSON(ctx, a.hubURL()+"/api/v1/conflicts", final)
+
+	if hasText || hasSem {
+		a.notifyUI(&protocol.Notification{
+			ID:        newID("notif"),
+			Level:     "error",
+			Title:     fmt.Sprintf("⚠️ 冲突预警: %s ↔ %s", incoming.DisplayName, selfName),
+			Subtitle:  fmt.Sprintf("%s (%s vs %s)", localState.RepoName, incoming.Branch, localState.Branch),
+			Body:      final.Summary,
+			CreatedAt: time.Now().UTC(),
+		})
+	}
+}
+
+func (a *Agent) runOfflineFallbackCheck(ctx context.Context, localState *gitops.RepoState, selfSnap, offlineSnap protocol.ChangeSnapshot) {
+	start := time.Now()
+	textConflicts, _ := gitops.CheckTextConflicts(ctx, localState.RepoPath, localState, offlineSnap)
+
+	status := protocol.ConflictClean
+	summary := fmt.Sprintf("离线兜底预检：与 %s 上次快照 (%s) 无文本冲突", offlineSnap.DisplayName, offlineSnap.Branch)
+	if len(textConflicts) > 0 {
+		status = protocol.ConflictText
+		summary = fmt.Sprintf("离线兜底预检：与 %s 上次快照存在 %d 处文本冲突（%s）", offlineSnap.DisplayName, len(textConflicts), textConflicts[0].File)
+	}
+
+	rep := protocol.ConflictReport{
+		ReportID:         newID("conf"),
+		SourcePeerID:     selfSnap.PeerID,
+		SourceName:       selfSnap.DisplayName,
+		SourceBranch:     selfSnap.Branch,
+		SourceSnapshotID: selfSnap.SnapshotID,
+		TargetPeerID:     offlineSnap.PeerID,
+		TargetName:       offlineSnap.DisplayName,
+		TargetBranch:     offlineSnap.Branch,
+		CheckerPeerID:    selfSnap.PeerID,
+		OfflineFallback:  true,
+		RepoID:           selfSnap.RepoID,
+		RepoName:         selfSnap.RepoName,
+		Status:           status,
+		Stage:            "离线兜底完成",
+		Summary:          summary,
+		TextConflicts:    textConflicts,
+		DurationMs:       time.Since(start).Milliseconds(),
+		CreatedAt:        time.Now().UTC(),
+	}
+	_ = a.postJSON(ctx, a.hubURL()+"/api/v1/conflicts", rep)
+}
+
+func (a *Agent) watchLoop(ctx context.Context) {
+	a.mu.RLock()
+	interval := time.Duration(a.cfg.PollIntervalSec) * time.Second
+	a.mu.RUnlock()
+	if interval < 2*time.Second {
+		interval = 2 * time.Second
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			a.sendHeartbeat(ctx)
+			a.mu.RLock()
+			enableWIP := a.cfg.EnableWIPWatch && !a.cfg.Paused
+			repos := append([]config.RepoConfig(nil), a.cfg.Repos...)
+			a.mu.RUnlock()
+			if enableWIP {
+				for _, r := range repos {
+					a.ScanAndPublishRepo(ctx, r, false)
+				}
+			}
+		}
+	}
+}
+
+func (a *Agent) sseLoop(ctx context.Context) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		err := a.connectSSE(ctx)
+		if err != nil && ctx.Err() == nil {
+			a.mu.Lock()
+			wasConnected := a.state.Connected
+			a.state.Connected = false
+			a.mu.Unlock()
+			if wasConnected {
+				a.addLog("与内网 Hub 断开连接，3 秒后重连...")
+			}
+			a.notifyUI(nil)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(3 * time.Second):
+		}
+	}
+}
+
+func (a *Agent) connectSSE(ctx context.Context) error {
+	a.mu.RLock()
+	hubURL := strings.TrimRight(a.cfg.HubURL, "/")
+	peerID := a.cfg.PeerID
+	a.mu.RUnlock()
+
+	endpoint := fmt.Sprintf("%s/api/v1/events?peer_id=%s", hubURL, url.QueryEscape(peerID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	client := &http.Client{}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("sse status %d", resp.StatusCode)
+	}
+
+	go a.sendHeartbeat(ctx)
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		raw := strings.TrimPrefix(line, "data: ")
+		var env struct {
+			Type    protocol.HubEventType `json:"type"`
+			Payload json.RawMessage       `json:"payload"`
+		}
+		if err := json.Unmarshal([]byte(raw), &env); err != nil {
+			continue
+		}
+		a.handleHubEvent(ctx, env.Type, env.Payload)
+	}
+	return scanner.Err()
+}
+
+func (a *Agent) handleHubEvent(ctx context.Context, evtType protocol.HubEventType, payload json.RawMessage) {
+	switch evtType {
+	case protocol.EventStateSync:
+		var st protocol.HubState
+		if err := json.Unmarshal(payload, &st); err != nil {
+			return
+		}
+		a.mu.Lock()
+		st.HubURL = a.cfg.HubURL
+		st.Connected = true
+		a.state = st
+		a.mu.Unlock()
+		a.notifyUI(nil)
+
+	case protocol.EventPeerUpdate:
+		var peers []protocol.PeerInfo
+		if err := json.Unmarshal(payload, &peers); err != nil {
+			return
+		}
+		a.mu.Lock()
+		a.state.Connected = true
+		a.state.Peers = peers
+		a.state.UpdatedAt = time.Now().UTC()
+		a.mu.Unlock()
+		a.notifyUI(nil)
+
+	case protocol.EventSnapshotBroadcast:
+		var snap protocol.ChangeSnapshot
+		if err := json.Unmarshal(payload, &snap); err != nil {
+			return
+		}
+		go a.handleIncomingSnapshot(ctx, snap)
+
+	case protocol.EventReviewReport:
+		var rep protocol.ReviewReport
+		if err := json.Unmarshal(payload, &rep); err != nil {
+			return
+		}
+		a.mu.Lock()
+		upsertReview(&a.state.Reviews, rep)
+		a.state.UpdatedAt = time.Now().UTC()
+		a.mu.Unlock()
+		if rep.Status != protocol.ReviewRunning {
+			go a.saveHistory()
+		}
+		a.notifyUI(nil)
+
+	case protocol.EventConflictReport:
+		var rep protocol.ConflictReport
+		if err := json.Unmarshal(payload, &rep); err != nil {
+			return
+		}
+		a.mu.Lock()
+		selfID := a.cfg.PeerID
+		upsertConflict(&a.state.Conflicts, rep)
+		a.state.UpdatedAt = time.Now().UTC()
+		a.mu.Unlock()
+		if rep.Status != protocol.ConflictRunning {
+			go a.saveHistory()
+		}
+
+		var notif *protocol.Notification
+		if rep.SourcePeerID == selfID && rep.CheckerPeerID != selfID &&
+			(rep.Status == protocol.ConflictText || rep.Status == protocol.ConflictSemantic || rep.Status == protocol.ConflictBoth) {
+			notif = &protocol.Notification{
+				ID:        newID("notif"),
+				Level:     "error",
+				Title:     fmt.Sprintf("⚠️ %s 的 Bot 报告冲突", rep.TargetName),
+				Subtitle:  fmt.Sprintf("%s (%s ↔ %s)", rep.RepoName, rep.SourceBranch, rep.TargetBranch),
+				Body:      rep.Summary,
+				CreatedAt: time.Now().UTC(),
+			}
+		}
+		a.notifyUI(notif)
+	}
+}
+
+func (a *Agent) refreshRepoIndex(ctx context.Context) {
+	a.mu.Lock()
+	repos := append([]config.RepoConfig(nil), a.cfg.Repos...)
+	a.mu.Unlock()
+
+	for _, r := range repos {
+		repoID, _, err := gitops.DetectRepoID(ctx, r.Path)
+		if err == nil {
+			a.mu.Lock()
+			if r.RepoID != "" {
+				repoID = r.RepoID
+			}
+			a.repoIDToPath[repoID] = r.Path
+			a.mu.Unlock()
+		}
+	}
+}
+
+func (a *Agent) sendHeartbeat(ctx context.Context) {
+	a.mu.RLock()
+	cfg := *a.cfg
+	prov := a.runner.ResolvedProvider()
+	a.mu.RUnlock()
+
+	hostname, _ := os.Hostname()
+	summaries := make([]protocol.RepoSummary, 0, len(cfg.Repos))
+	for _, r := range cfg.Repos {
+		st, err := gitops.InspectRepo(ctx, r.Path, r.RepoID, r.Name)
+		if err != nil {
+			continue
+		}
+		a.mu.Lock()
+		a.repoIDToPath[st.RepoID] = st.RepoPath
+		a.mu.Unlock()
+		summaries = append(summaries, protocol.RepoSummary{
+			RepoID:       st.RepoID,
+			RepoName:     st.RepoName,
+			Branch:       st.Branch,
+			HeadCommit:   st.HeadCommit,
+			BaseCommit:   st.BaseCommit,
+			IsDirty:      st.IsDirty,
+			ChangedFiles: st.ChangedFiles,
+			UpdatedAt:    time.Now().UTC(),
+		})
+	}
+
+	info := protocol.PeerInfo{
+		PeerID:      cfg.PeerID,
+		DisplayName: cfg.DisplayName,
+		Hostname:    hostname,
+		AIProvider:  prov,
+		Online:      true,
+		LastSeen:    time.Now().UTC(),
+		Repos:       summaries,
+	}
+	_ = a.postJSON(ctx, a.hubURL()+"/api/v1/peers/heartbeat", info)
+}
+
+func (a *Agent) publishSnapshot(ctx context.Context, snap protocol.ChangeSnapshot) (*protocol.PublishSnapshotResponse, error) {
+	body, err := json.Marshal(snap)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.hubURL()+"/api/v1/snapshots", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := a.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("hub snapshots status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var out protocol.PublishSnapshotResponse
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	return &out, nil
+}
+
+func (a *Agent) postJSON(ctx context.Context, endpoint string, v any) error {
+	body, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := a.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	return nil
+}
+
+func (a *Agent) hubURL() string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return strings.TrimRight(a.cfg.HubURL, "/")
+}
+
+func (a *Agent) startLocalAPI(addr string) error {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/state", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(a.State())
+	})
+	mux.HandleFunc("/api/v1/trigger/commit", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			RepoPath string `json:"repo_path"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		a.mu.RLock()
+		repos := append([]config.RepoConfig(nil), a.cfg.Repos...)
+		a.mu.RUnlock()
+		triggered := 0
+		for _, rc := range repos {
+			if req.RepoPath == "" || rc.Path == req.RepoPath {
+				go a.ScanAndPublishRepo(context.Background(), rc, true)
+				triggered++
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "triggered": triggered})
+	})
+	mux.HandleFunc("/api/v1/trigger/check-all", func(w http.ResponseWriter, r *http.Request) {
+		go a.TriggerAllReviews(context.Background())
+		_ = a.TriggerCheckAll(context.Background())
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	})
+
+	a.mu.Lock()
+	a.localServer = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	a.mu.Unlock()
+	go func() {
+		_ = a.localServer.Serve(ln)
+	}()
+	return nil
+}
+
+func upsertReview(list *[]protocol.ReviewReport, rep protocol.ReviewReport) {
+	for i := range *list {
+		if (*list)[i].ReportID == rep.ReportID {
+			(*list)[i] = rep
+			return
+		}
+	}
+	*list = append([]protocol.ReviewReport{rep}, *list...)
+	if len(*list) > 50 {
+		*list = (*list)[:50]
+	}
+}
+
+func upsertConflict(list *[]protocol.ConflictReport, rep protocol.ConflictReport) {
+	for i := range *list {
+		if (*list)[i].ReportID == rep.ReportID {
+			(*list)[i] = rep
+			return
+		}
+	}
+	*list = append([]protocol.ConflictReport{rep}, *list...)
+	if len(*list) > 50 {
+		*list = (*list)[:50]
+	}
+}
+
+func isIgnoredBranch(branch string, prefixes []string) bool {
+	for _, p := range prefixes {
+		p = strings.TrimSpace(p)
+		if p != "" && strings.HasPrefix(branch, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func allFilesIgnored(files, globs []string) bool {
+	if len(globs) == 0 {
+		return false
+	}
+	for _, f := range files {
+		base := filepath.Base(f)
+		matched := false
+		for _, g := range globs {
+			if ok, _ := filepath.Match(g, base); ok {
+				matched = true
+				break
+			}
+			if ok, _ := filepath.Match(g, f); ok {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+func newID(prefix string) string {
+	b := make([]byte, 4)
+	_, _ = rand.Read(b)
+	return prefix + "-" + hex.EncodeToString(b)
+}

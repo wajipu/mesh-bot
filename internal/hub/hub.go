@@ -1,0 +1,429 @@
+package hub
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"sort"
+	"sync"
+	"time"
+
+	"mesh-bot/internal/protocol"
+)
+
+const (
+	maxStoredReviews   = 100
+	maxStoredConflicts = 100
+)
+
+type sseClient struct {
+	peerID string
+	ch     chan protocol.HubEvent
+}
+
+// Hub is the lightweight LAN coordinator that tracks online peers, caches latest
+// change snapshots for offline fallback, and relays events between developer bots.
+type Hub struct {
+	mu          sync.RWMutex
+	peers       map[string]*protocol.PeerInfo
+	snapshots   map[string]protocol.ChangeSnapshot // key: peerID + "|" + repoID
+	reviews     []protocol.ReviewReport
+	conflicts   []protocol.ConflictReport
+	subscribers map[*sseClient]struct{}
+
+	server *http.Server
+}
+
+// New creates a new Hub instance.
+func New() *Hub {
+	return &Hub{
+		peers:       make(map[string]*protocol.PeerInfo),
+		snapshots:   make(map[string]protocol.ChangeSnapshot),
+		subscribers: make(map[*sseClient]struct{}),
+	}
+}
+
+// Handler returns the HTTP handler for the Hub (useful for httptest as well as production).
+func (h *Hub) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", h.handleHealth)
+	mux.HandleFunc("/api/v1/state", h.handleState)
+	mux.HandleFunc("/api/v1/events", h.handleEvents)
+	mux.HandleFunc("/api/v1/peers/heartbeat", h.handleHeartbeat)
+	mux.HandleFunc("/api/v1/snapshots", h.handlePublishSnapshot)
+	mux.HandleFunc("/api/v1/reviews", h.handlePublishReview)
+	mux.HandleFunc("/api/v1/conflicts", h.handlePublishConflict)
+	mux.HandleFunc("/api/v1/check-all", h.handleCheckAll)
+	return mux
+}
+
+// Start binds and serves the Hub on addr (e.g. ":19810").
+func (h *Hub) Start(addr string) (string, error) {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return "", err
+	}
+	h.server = &http.Server{
+		Handler:           h.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go func() {
+		_ = h.server.Serve(ln)
+	}()
+	return ln.Addr().String(), nil
+}
+
+// Shutdown stops the Hub gracefully.
+func (h *Hub) Shutdown(ctx context.Context) error {
+	if h.server == nil {
+		return nil
+	}
+	return h.server.Shutdown(ctx)
+}
+
+func (h *Hub) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":   true,
+		"time": time.Now().UTC(),
+	})
+}
+
+func (h *Hub) handleState(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, h.StateSnapshot())
+}
+
+// StateSnapshot returns a copy of the current HubState.
+func (h *Hub) StateSnapshot() protocol.HubState {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	peers := make([]protocol.PeerInfo, 0, len(h.peers))
+	for _, p := range h.peers {
+		peers = append(peers, *p)
+	}
+	sort.Slice(peers, func(i, j int) bool {
+		if peers[i].Online != peers[j].Online {
+			return peers[i].Online
+		}
+		return peers[i].DisplayName < peers[j].DisplayName
+	})
+
+	reviews := append([]protocol.ReviewReport(nil), h.reviews...)
+	conflicts := append([]protocol.ConflictReport(nil), h.conflicts...)
+
+	return protocol.HubState{
+		Connected: true,
+		Peers:     peers,
+		Reviews:   reviews,
+		Conflicts: conflicts,
+		UpdatedAt: time.Now().UTC(),
+	}
+}
+
+func (h *Hub) handleEvents(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	peerID := r.URL.Query().Get("peer_id")
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+
+	client := &sseClient{
+		peerID: peerID,
+		ch:     make(chan protocol.HubEvent, 64),
+	}
+
+	h.mu.Lock()
+	h.subscribers[client] = struct{}{}
+	if peerID != "" {
+		if p, exists := h.peers[peerID]; exists {
+			p.Online = true
+			p.LastSeen = time.Now().UTC()
+		}
+	}
+	h.mu.Unlock()
+
+	// Send initial full state sync
+	_ = writeSSE(w, protocol.HubEvent{
+		Type:      protocol.EventStateSync,
+		Timestamp: time.Now().UTC(),
+		Payload:   h.StateSnapshot(),
+	})
+	flusher.Flush()
+
+	if peerID != "" {
+		h.broadcast(protocol.HubEvent{
+			Type:      protocol.EventPeerUpdate,
+			Timestamp: time.Now().UTC(),
+			Payload:   h.StateSnapshot().Peers,
+		}, "")
+	}
+
+	defer func() {
+		h.mu.Lock()
+		delete(h.subscribers, client)
+		if peerID != "" {
+			// Only mark offline if no other active SSE connection exists for this peerID
+			stillOnline := false
+			for sub := range h.subscribers {
+				if sub.peerID == peerID {
+					stillOnline = true
+					break
+				}
+			}
+			if !stillOnline {
+				if p, exists := h.peers[peerID]; exists {
+					p.Online = false
+					p.LastSeen = time.Now().UTC()
+				}
+			}
+		}
+		h.mu.Unlock()
+
+		if peerID != "" {
+			h.broadcast(protocol.HubEvent{
+				Type:      protocol.EventPeerUpdate,
+				Timestamp: time.Now().UTC(),
+				Payload:   h.StateSnapshot().Peers,
+			}, "")
+		}
+	}()
+
+	keepalive := time.NewTicker(20 * time.Second)
+	defer keepalive.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-keepalive.C:
+			_, _ = fmt.Fprint(w, ": ping\n\n")
+			flusher.Flush()
+		case evt := <-client.ch:
+			if err := writeSSE(w, evt); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
+}
+
+func (h *Hub) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var info protocol.PeerInfo
+	if err := json.NewDecoder(r.Body).Decode(&info); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if info.PeerID == "" {
+		http.Error(w, "peer_id required", http.StatusBadRequest)
+		return
+	}
+	info.Online = true
+	info.LastSeen = time.Now().UTC()
+
+	h.mu.Lock()
+	h.peers[info.PeerID] = &info
+	h.mu.Unlock()
+
+	h.broadcast(protocol.HubEvent{
+		Type:      protocol.EventPeerUpdate,
+		Timestamp: time.Now().UTC(),
+		Payload:   h.StateSnapshot().Peers,
+	}, "")
+
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (h *Hub) handlePublishSnapshot(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var snap protocol.ChangeSnapshot
+	if err := json.NewDecoder(r.Body).Decode(&snap); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if snap.PeerID == "" || snap.RepoID == "" {
+		http.Error(w, "peer_id and repo_id required", http.StatusBadRequest)
+		return
+	}
+	if snap.CreatedAt.IsZero() {
+		snap.CreatedAt = time.Now().UTC()
+	}
+
+	h.mu.Lock()
+	key := snap.PeerID + "|" + snap.RepoID
+	h.snapshots[key] = snap
+
+	// Collect offline peers' cached snapshots on the same repo for fallback pre-check
+	var offlineSnaps []protocol.ChangeSnapshot
+	for _, cached := range h.snapshots {
+		if cached.PeerID == snap.PeerID || cached.RepoID != snap.RepoID {
+			continue
+		}
+		p, ok := h.peers[cached.PeerID]
+		if !ok || !p.Online {
+			offlineSnaps = append(offlineSnaps, cached)
+		}
+	}
+	h.mu.Unlock()
+
+	notified := h.broadcast(protocol.HubEvent{
+		Type:      protocol.EventSnapshotBroadcast,
+		Timestamp: time.Now().UTC(),
+		Payload:   snap,
+	}, snap.PeerID)
+
+	writeJSON(w, http.StatusOK, protocol.PublishSnapshotResponse{
+		NotifiedPeers:    notified,
+		OfflineSnapshots: offlineSnaps,
+	})
+}
+
+func (h *Hub) handlePublishReview(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var rep protocol.ReviewReport
+	if err := json.NewDecoder(r.Body).Decode(&rep); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if rep.CreatedAt.IsZero() {
+		rep.CreatedAt = time.Now().UTC()
+	}
+
+	h.mu.Lock()
+	updated := false
+	for i := range h.reviews {
+		if h.reviews[i].ReportID == rep.ReportID {
+			h.reviews[i] = rep
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		h.reviews = append([]protocol.ReviewReport{rep}, h.reviews...)
+		if len(h.reviews) > maxStoredReviews {
+			h.reviews = h.reviews[:maxStoredReviews]
+		}
+	}
+	h.mu.Unlock()
+
+	h.broadcast(protocol.HubEvent{
+		Type:      protocol.EventReviewReport,
+		Timestamp: time.Now().UTC(),
+		Payload:   rep,
+	}, "")
+
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (h *Hub) handlePublishConflict(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var rep protocol.ConflictReport
+	if err := json.NewDecoder(r.Body).Decode(&rep); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if rep.CreatedAt.IsZero() {
+		rep.CreatedAt = time.Now().UTC()
+	}
+
+	h.mu.Lock()
+	updated := false
+	for i := range h.conflicts {
+		if h.conflicts[i].ReportID == rep.ReportID {
+			h.conflicts[i] = rep
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		h.conflicts = append([]protocol.ConflictReport{rep}, h.conflicts...)
+		if len(h.conflicts) > maxStoredConflicts {
+			h.conflicts = h.conflicts[:maxStoredConflicts]
+		}
+	}
+	h.mu.Unlock()
+
+	h.broadcast(protocol.HubEvent{
+		Type:      protocol.EventConflictReport,
+		Timestamp: time.Now().UTC(),
+		Payload:   rep,
+	}, "")
+
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (h *Hub) handleCheckAll(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	h.mu.RLock()
+	snaps := make([]protocol.ChangeSnapshot, 0, len(h.snapshots))
+	for _, s := range h.snapshots {
+		snaps = append(snaps, s)
+	}
+	h.mu.RUnlock()
+
+	for _, snap := range snaps {
+		h.broadcast(protocol.HubEvent{
+			Type:      protocol.EventSnapshotBroadcast,
+			Timestamp: time.Now().UTC(),
+			Payload:   snap,
+		}, snap.PeerID)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"broadcasted": len(snaps)})
+}
+
+func (h *Hub) broadcast(evt protocol.HubEvent, excludePeerID string) int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	count := 0
+	for sub := range h.subscribers {
+		if excludePeerID != "" && sub.peerID == excludePeerID {
+			continue
+		}
+		select {
+		case sub.ch <- evt:
+			count++
+		default:
+			// Drop if slow consumer; client can always re-sync via /api/v1/state
+		}
+	}
+	return count
+}
+
+func writeSSE(w http.ResponseWriter, evt protocol.HubEvent) error {
+	data, err := json.Marshal(evt)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", evt.Type, data)
+	return err
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
