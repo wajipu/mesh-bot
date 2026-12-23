@@ -543,129 +543,91 @@ func (c *FeishuClient) ReplyInThread(ctx context.Context, rootMessageID, markdow
 	return fmt.Errorf("当前通道不支持话题回复（请启用 lark-cli 或飞书企业机器人）")
 }
 
-// SendConflictCard pushes a structured interactive card for a cross-peer conflict.
+// SendConflictCard pushes a cross-peer conflict as a clean native Feishu Topic
+// (root post summarizing the conflict pair + immediate thread reply with L1/L2 details & fix direction).
 func (c *FeishuClient) SendConflictCard(ctx context.Context, rep protocol.ConflictReport) error {
-	template := "red"
 	kindLabel := "文本合并冲突"
 	switch rep.Status {
 	case protocol.ConflictSemantic:
-		template = "orange"
 		kindLabel = "AI 语义/接口冲突"
 	case protocol.ConflictBoth:
-		template = "red"
 		kindLabel = "文本 + 语义双重冲突"
 	}
 
-	var b strings.Builder
-	fmt.Fprintf(&b, "**仓库**：`%s`\n", rep.RepoName)
-	fmt.Fprintf(&b, "**涉及队友**：**%s** (`%s`) ↔ **%s** (`%s`)\n", rep.SourceName, rep.SourceBranch, rep.TargetName, rep.TargetBranch)
-	fmt.Fprintf(&b, "**冲突类型**：%s\n", kindLabel)
-	fmt.Fprintf(&b, "**结论**：%s\n", rep.Summary)
+	title := fmt.Sprintf("⚠️ 跨人代码冲突：%s ↔ %s（%s）", rep.SourceName, rep.TargetName, rep.RepoName)
+	rootBody := fmt.Sprintf("涉及分支：%s ↔ %s\n冲突类型：%s\n结论：%s",
+		rep.SourceBranch, rep.TargetBranch, kindLabel, rep.Summary)
+	mdForCLI := fmt.Sprintf("**%s**\n%s", title, rootBody)
 
+	var detail strings.Builder
 	if len(rep.TextConflicts) > 0 {
-		fmt.Fprintf(&b, "\n**L1 文本冲突文件（共 %d 个）：**\n", len(rep.TextConflicts))
+		fmt.Fprintf(&detail, "L1 文本冲突文件（共 %d 个）：\n", len(rep.TextConflicts))
 		limit := 6
 		if len(rep.TextConflicts) < limit {
 			limit = len(rep.TextConflicts)
 		}
 		for _, tc := range rep.TextConflicts[:limit] {
-			fmt.Fprintf(&b, "- `%s`\n", tc.File)
+			fmt.Fprintf(&detail, "- %s\n", tc.File)
 		}
 		if len(rep.TextConflicts) > limit {
-			fmt.Fprintf(&b, "- *… 另有 %d 个冲突文件（在 MeshBot 状态栏查看完整列表）*\n", len(rep.TextConflicts)-limit)
+			fmt.Fprintf(&detail, "- … 另有 %d 个冲突文件\n", len(rep.TextConflicts)-limit)
 		}
 	}
 	if len(rep.SemanticConflicts) > 0 {
-		fmt.Fprintf(&b, "\n**L2 语义/接口影响（共 %d 项）：**\n", len(rep.SemanticConflicts))
+		fmt.Fprintf(&detail, "L2 语义/接口影响（共 %d 项）：\n", len(rep.SemanticConflicts))
 		limit := 4
 		if len(rep.SemanticConflicts) < limit {
 			limit = len(rep.SemanticConflicts)
 		}
 		for _, sc := range rep.SemanticConflicts[:limit] {
-			fmt.Fprintf(&b, "- **[%s] %s**：%s\n", sc.Severity, sc.Title, truncateRunes(sc.Detail, 90))
+			fmt.Fprintf(&detail, "- [%s] %s：%s\n", sc.Severity, sc.Title, truncateRunes(sc.Detail, 90))
 		}
 		if len(rep.SemanticConflicts) > limit {
-			fmt.Fprintf(&b, "- *… 另有 %d 项语义影响*\n", len(rep.SemanticConflicts)-limit)
+			fmt.Fprintf(&detail, "- … 另有 %d 项语义影响\n", len(rep.SemanticConflicts)-limit)
 		}
 	}
 	if rep.FixPrompt != "" {
-		fmt.Fprintf(&b, "\n**建议协同方向：**\n> %s\n", truncateRunes(rep.FixPrompt, 200))
+		fmt.Fprintf(&detail, "建议协同方向：%s\n", truncateRunes(rep.FixPrompt, 200))
+	}
+	detailText := strings.TrimSpace(detail.String())
+	if detailText == "" {
+		detailText = "请两位队友直接在本话题内对齐处理。"
 	}
 
-	title := fmt.Sprintf("⚠️ 跨人代码冲突：%s ↔ %s", rep.SourceName, rep.TargetName)
-	md := b.String()
-
-	var actions []any
-	if c.IsAppMode() {
-		actions = []any{
-			map[string]any{
-				"tag":  "button",
-				"type": "primary",
-				"text": map[string]any{"tag": "plain_text", "content": "✅ 已对齐处理"},
-				"value": map[string]any{
-					"action":    "resolve_conflict",
-					"report_id": rep.ReportID,
-					"title":     title,
-					"body":      md,
-				},
-			},
-			map[string]any{
-				"tag":  "button",
-				"type": "default",
-				"text": map[string]any{"tag": "plain_text", "content": "🔄 重新全员检测"},
-				"value": map[string]any{
-					"action":    "recheck_all",
-					"report_id": rep.ReportID,
-				},
-			},
-		}
+	rootID, err := c.sendTopicPostReturningID(ctx, title, rootBody, mdForCLI)
+	if err != nil {
+		return err
 	}
-	return c.sendCard(ctx, title, template, md, actions)
+	if rootID != "" {
+		_ = c.ReplyInThread(ctx, rootID, detailText)
+	}
+	return nil
 }
 
-// SendNeedsDecisionCard pushes a team-alignment card when a commit needs architectural/contract decision.
+// SendNeedsDecisionCard pushes a team-alignment topic when a commit needs architectural/contract decision.
 func (c *FeishuClient) SendNeedsDecisionCard(ctx context.Context, rep protocol.ReviewReport) error {
-	var b strings.Builder
-	fmt.Fprintf(&b, "**仓库**：`%s` (`%s`)\n", rep.RepoName, rep.Branch)
-	fmt.Fprintf(&b, "**提交人**：**%s**\n", rep.DisplayName)
-	fmt.Fprintf(&b, "**摘要**：%s\n", rep.Summary)
-	if len(rep.Findings) > 0 {
-		b.WriteString("\n**待确认事项：**\n")
-		for _, f := range rep.Findings {
-			fmt.Fprintf(&b, "- **[%s] %s**：%s\n", f.Severity, f.Title, f.Detail)
-		}
-	}
-	title := fmt.Sprintf("🤔 接口/口径需拍板：%s (%s)", rep.RepoName, rep.DisplayName)
-	md := b.String()
+	title := fmt.Sprintf("🤔 接口/口径需拍板：%s（%s）", rep.RepoName, rep.DisplayName)
+	rootBody := fmt.Sprintf("分支：%s\n摘要：%s", rep.Branch, rep.Summary)
+	mdForCLI := fmt.Sprintf("**%s**\n%s", title, rootBody)
 
-	var actions []any
-	if c.IsAppMode() {
-		actions = []any{
-			map[string]any{
-				"tag":  "button",
-				"type": "primary",
-				"text": map[string]any{"tag": "plain_text", "content": "✅ 拍板通过"},
-				"value": map[string]any{
-					"action":    "approve_decision",
-					"report_id": rep.ReportID,
-					"title":     rep.RepoName,
-					"body":      md,
-				},
-			},
-			map[string]any{
-				"tag":  "button",
-				"type": "danger",
-				"text": map[string]any{"tag": "plain_text", "content": "🔧 退回修改"},
-				"value": map[string]any{
-					"action":    "reject_decision",
-					"report_id": rep.ReportID,
-					"title":     rep.RepoName,
-					"body":      md,
-				},
-			},
+	var detail strings.Builder
+	if len(rep.Findings) > 0 {
+		detail.WriteString("待确认事项：\n")
+		for _, f := range rep.Findings {
+			fmt.Fprintf(&detail, "- [%s] %s：%s\n", f.Severity, f.Title, truncateRunes(f.Detail, 100))
 		}
+	} else {
+		detail.WriteString("请相关同学直接在本话题内确认拍板。")
 	}
-	return c.sendCard(ctx, title, "purple", md, actions)
+
+	rootID, err := c.sendTopicPostReturningID(ctx, title, rootBody, mdForCLI)
+	if err != nil {
+		return err
+	}
+	if rootID != "" {
+		_ = c.ReplyInThread(ctx, rootID, strings.TrimSpace(detail.String()))
+	}
+	return nil
 }
 
 // SendTestCard sends a connectivity verification card to the Feishu group.
