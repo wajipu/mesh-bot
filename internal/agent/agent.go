@@ -45,14 +45,21 @@ type Agent struct {
 	embeddedHub  *hub.Hub
 	localServer  *http.Server
 	httpClient   *http.Client
-	state        protocol.HubState
-	logs         []string
-	lastFP       map[string]string
-	pendingFP    map[string]string
-	pendingSince map[string]time.Time
-	repoIDToPath map[string]string
-	onUpdate     UpdateHandler
-	cancel       context.CancelFunc
+	state         protocol.HubState
+	logs          []string
+	lastFP        map[string]string
+	pendingFP     map[string]string
+	pendingSince  map[string]time.Time
+	activeReviews map[string]inFlightReview // repoID -> currently running self-review
+	repoIDToPath  map[string]string
+	onUpdate      UpdateHandler
+	cancel        context.CancelFunc
+}
+
+type inFlightReview struct {
+	fingerprint string
+	reportID    string
+	cancel      context.CancelFunc
 }
 
 func runnerFromConfig(cfg *config.Config) *ai.Runner {
@@ -81,10 +88,11 @@ func New(cfg *config.Config, cfgPath string) *Agent {
 		yx:           yunxiao.NewClient(cfg.Yunxiao),
 		sem:          make(chan struct{}, conc),
 		httpClient:   &http.Client{Timeout: 15 * time.Second},
-		lastFP:       make(map[string]string),
-		pendingFP:    make(map[string]string),
-		pendingSince: make(map[string]time.Time),
-		repoIDToPath: make(map[string]string),
+		lastFP:        make(map[string]string),
+		pendingFP:     make(map[string]string),
+		pendingSince:  make(map[string]time.Time),
+		activeReviews: make(map[string]inFlightReview),
+		repoIDToPath:  make(map[string]string),
 		state: protocol.HubState{
 			HubURL:    cfg.HubURL,
 			Connected: false,
@@ -307,39 +315,21 @@ func (a *Agent) ListYunxiaoBranches(ctx context.Context, yxRepoID int64) ([]yunx
 	return a.yx.ListBranches(ctx, yxRepoID, 8)
 }
 
-// AddYunxiaoRepo adds a matched local clone of a Yunxiao repository to watched repos.
+// AddYunxiaoRepo adds a matched local clone of a Yunxiao repository to watched repos,
+// setting its Yunxiao name and ID before triggering the first scan.
 func (a *Agent) AddYunxiaoRepo(ctx context.Context, yxRepo yunxiao.Repository) (*config.RepoConfig, error) {
 	if yxRepo.LocalPath == "" {
 		return nil, fmt.Errorf("项目 %s 尚未在本机克隆", yxRepo.Name)
 	}
-	rc, err := a.AddRepo(ctx, yxRepo.LocalPath, true)
-	if err != nil {
-		return nil, err
-	}
-	a.mu.Lock()
-	for i := range a.cfg.Repos {
-		if a.cfg.Repos[i].Path == rc.Path {
-			a.cfg.Repos[i].YunxiaoRepoID = yxRepo.ID
-			if yxRepo.Name != "" {
-				a.cfg.Repos[i].Name = yxRepo.Name
-			}
-			cp := a.cfg.Repos[i]
-			rc = &cp
-			break
-		}
-	}
-	cfgCopy := *a.cfg
-	cfgPath := a.cfgPath
-	a.mu.Unlock()
-	if cfgPath != "" {
-		_ = config.Save(cfgPath, &cfgCopy)
-	}
-	a.notifyUI(nil)
-	return rc, nil
+	return a.addRepoWithMeta(ctx, yxRepo.LocalPath, yxRepo.Name, yxRepo.ID, true)
 }
 
 // AddRepo adds a local git repo to watch, installs post-commit hook, saves config, and triggers initial sync.
 func (a *Agent) AddRepo(ctx context.Context, repoPath string, installHook bool) (*config.RepoConfig, error) {
+	return a.addRepoWithMeta(ctx, repoPath, "", 0, installHook)
+}
+
+func (a *Agent) addRepoWithMeta(ctx context.Context, repoPath, overrideName string, yxRepoID int64, installHook bool) (*config.RepoConfig, error) {
 	absPath, err := filepath.Abs(repoPath)
 	if err != nil {
 		return nil, err
@@ -348,26 +338,43 @@ func (a *Agent) AddRepo(ctx context.Context, repoPath string, installHook bool) 
 	if err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(overrideName) != "" {
+		repoName = strings.TrimSpace(overrideName)
+	}
 
 	a.mu.Lock()
-	for _, r := range a.cfg.Repos {
-		if r.Path == absPath {
+	for i := range a.cfg.Repos {
+		if a.cfg.Repos[i].Path == absPath {
+			if yxRepoID > 0 {
+				a.cfg.Repos[i].YunxiaoRepoID = yxRepoID
+			}
+			if strings.TrimSpace(overrideName) != "" {
+				a.cfg.Repos[i].Name = strings.TrimSpace(overrideName)
+			}
+			cp := a.cfg.Repos[i]
+			cfgCopy := *a.cfg
+			cfgPath := a.cfgPath
 			a.mu.Unlock()
-			return &r, nil
+			if cfgPath != "" {
+				_ = config.Save(cfgPath, &cfgCopy)
+			}
+			a.notifyUI(nil)
+			return &cp, nil
 		}
 	}
 	rc := config.RepoConfig{
-		Path:    absPath,
-		RepoID:  repoID,
-		Name:    repoName,
-		Enabled: config.BoolPtr(true),
+		Path:          absPath,
+		RepoID:        repoID,
+		Name:          repoName,
+		YunxiaoRepoID: yxRepoID,
+		Enabled:       config.BoolPtr(true),
 	}
 	if pc := config.LoadProjectFileConfig(absPath); pc != nil {
 		if pc.RepoID != "" {
 			rc.RepoID = pc.RepoID
 			repoID = pc.RepoID
 		}
-		if pc.Name != "" {
+		if pc.Name != "" && strings.TrimSpace(overrideName) == "" {
 			rc.Name = pc.Name
 		}
 	}
@@ -385,7 +392,7 @@ func (a *Agent) AddRepo(ctx context.Context, repoPath string, installHook bool) 
 		_ = config.Save(cfgPath, &cfgCopy)
 	}
 
-	a.addLog("已添加监听仓库: %s (%s)", repoName, repoID)
+	a.addLog("已添加监听仓库: %s (%s)", rc.Name, repoID)
 	go a.sendHeartbeat(ctx)
 	go a.ScanAndPublishRepo(ctx, rc, true)
 	return &rc, nil
@@ -638,10 +645,39 @@ func (a *Agent) ScanAndPublishRepo(ctx context.Context, rc config.RepoConfig, fo
 }
 
 func (a *Agent) runSelfReview(ctx context.Context, repoPath string, snap protocol.ChangeSnapshot) {
+	// Single-flight deduplication per repo: avoid stacking duplicate reviews on the same repo.
+	a.mu.Lock()
+	if cur, exists := a.activeReviews[snap.RepoID]; exists {
+		if cur.fingerprint == snap.Fingerprint {
+			a.mu.Unlock()
+			a.addLog("⏭ 仓库 %s 已有相同改动的自检正在运行，跳过重复启动", snap.RepoName)
+			return
+		}
+		// Newer code arrived: cancel the superseded review
+		cur.cancel()
+		delete(a.activeReviews, snap.RepoID)
+	}
+	revCtx, revCancel := context.WithCancel(ctx)
+	reportID := newID("rev")
+	a.activeReviews[snap.RepoID] = inFlightReview{
+		fingerprint: snap.Fingerprint,
+		reportID:    reportID,
+		cancel:      revCancel,
+	}
+	a.mu.Unlock()
+
+	defer func() {
+		revCancel()
+		a.mu.Lock()
+		if cur, ok := a.activeReviews[snap.RepoID]; ok && cur.reportID == reportID {
+			delete(a.activeReviews, snap.RepoID)
+		}
+		a.mu.Unlock()
+	}()
+
 	a.sem <- struct{}{}
 	defer func() { <-a.sem }()
 
-	reportID := newID("rev")
 	start := time.Now()
 	prov := a.ResolvedAIProvider()
 
@@ -667,7 +703,17 @@ func (a *Agent) runSelfReview(ctx context.Context, repoPath string, snap protoco
 	runner := a.runner
 	a.mu.RUnlock()
 
-	res, usedProv, err := runner.SelfReview(ctx, repoPath, snap)
+	res, usedProv, err := runner.SelfReview(revCtx, repoPath, snap)
+	if revCtx.Err() != nil && ctx.Err() == nil {
+		// Superseded by a newer commit/scan; mark clean/canceled so it leaves Running state
+		superseded := running
+		superseded.Status = protocol.ReviewPass
+		superseded.Stage = "已被新提交替代"
+		superseded.Summary = "已被更新的代码改动替代"
+		superseded.DurationMs = time.Since(start).Milliseconds()
+		_ = a.postJSON(ctx, a.hubURL()+"/api/v1/reviews", superseded)
+		return
+	}
 	final := running
 	final.Provider = usedProv
 	final.DurationMs = time.Since(start).Milliseconds()
