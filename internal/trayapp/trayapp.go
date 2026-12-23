@@ -59,10 +59,11 @@ type appUI struct {
 	yxStageIssues    []yunxiao.WorkItem
 	yxBoardSyncing   bool
 	identity         agent.UserIdentity
-	stageFilterDraft string
-	stageFilterInit  bool
-	lastSyncedStage  string
-	expandedTasks    map[string]bool
+	stageFilterDraft  string
+	stageFilterInit   bool
+	lastSyncedStage   string
+	forceUpdTriggered bool
+	expandedTasks     map[string]bool
 	toastText        string
 	toastExp         time.Time
 }
@@ -92,19 +93,38 @@ func Run(ctx context.Context, ag *agent.Agent) error {
 		viewModel.state = st
 		fly := viewModel.flyout
 		var syncedStage string
-		if st.TeamSettings != nil && strings.TrimSpace(st.TeamSettings.StageFilter) != "" {
-			sf := strings.TrimSpace(st.TeamSettings.StageFilter)
-			if sf != viewModel.lastSyncedStage {
+		var triggerForceUpdate bool
+		if st.TeamSettings != nil {
+			if sf := strings.TrimSpace(st.TeamSettings.StageFilter); sf != "" && sf != viewModel.lastSyncedStage {
 				viewModel.lastSyncedStage = sf
 				viewModel.stageFilterDraft = sf
 				viewModel.stageFilterInit = true
 				viewModel.yxIssues = nil
 				syncedStage = sf
 			}
+			// Hub-enforced silent auto-update for prebuilt Release clients (never auto-rebuilds dev source repo)
+			if mv := strings.TrimSpace(st.TeamSettings.MinVersion); mv != "" &&
+				!viewModel.forceUpdTriggered &&
+				updater.ResolveRepoDir() == "" &&
+				updater.IsVersionOlder(updater.Version, mv) {
+				viewModel.forceUpdTriggered = true
+				triggerForceUpdate = true
+			}
 		}
 		viewModel.mu.Unlock()
 		if syncedStage != "" {
 			go viewModel.syncIdentityAndIssues()
+		}
+		if triggerForceUpdate {
+			go func() {
+				sendDesktopNotification(&protocol.Notification{
+					ID:       "force-update",
+					Title:    "🔄 MeshBot 正在自动同步新版",
+					Subtitle: "团队 Hub 强制版本对齐",
+					Body:     "正在后台下载最新安装包并自动重启，无需手动操作",
+				})
+				viewModel.runApplyUpdate()
+			}()
 		}
 
 		trayMu.Lock()
@@ -333,6 +353,25 @@ func (u *appUI) runUpdateCheck(showToast bool) {
 	u.mu.Unlock()
 	if f != nil {
 		f.Invalidate()
+	}
+	if err == nil && res.HasUpdate && res.Mode == "release" && updater.ResolveRepoDir() == "" {
+		// Auto-apply Release updates silently in background so teammates stay on the latest version without manual clicks
+		u.mu.Lock()
+		already := u.forceUpdTriggered
+		u.forceUpdTriggered = true
+		u.mu.Unlock()
+		if !already {
+			go func(ver string) {
+				sendDesktopNotification(&protocol.Notification{
+					ID:       "auto-update",
+					Title:    "🔄 MeshBot 发现新版 " + ver,
+					Subtitle: "正在后台静默升级并自动重启",
+					Body:     "升级完成后会自动同步最新 Skill、MCP 与团队规则",
+				})
+				u.runApplyUpdate()
+			}(res.LatestVersion)
+			return
+		}
 	}
 	if !showToast {
 		return

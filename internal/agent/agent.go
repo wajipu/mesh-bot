@@ -26,6 +26,7 @@ import (
 	"mesh-bot/internal/hub"
 	"mesh-bot/internal/notify"
 	"mesh-bot/internal/protocol"
+	"mesh-bot/internal/updater"
 	"mesh-bot/internal/yunxiao"
 )
 
@@ -252,6 +253,7 @@ func (a *Agent) Start(parentCtx context.Context) error {
 		h.SetTeamSettings(protocol.TeamSettings{
 			StageFilter:  a.StageFilter(),
 			FeishuChatID: strings.TrimSpace(cfg.Feishu.ChatID),
+			MinVersion:   updater.Version,
 		})
 		if fc := notify.NewFeishuClient(cfg.Feishu); fc != nil {
 			h.SetFeishu(fc)

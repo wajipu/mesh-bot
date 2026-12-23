@@ -349,6 +349,35 @@ func runCmd(ctx context.Context, dir, name string, args ...string) (string, erro
 	return stdout.String(), nil
 }
 
+// IsVersionOlder reports whether semver string current (e.g. "0.1.18") is strictly older than target (e.g. "v0.1.20").
+func IsVersionOlder(current, target string) bool {
+	c := parseSemver(current)
+	t := parseSemver(target)
+	if t == [3]int{} {
+		return false
+	}
+	for i := 0; i < 3; i++ {
+		if c[i] != t[i] {
+			return c[i] < t[i]
+		}
+	}
+	return false
+}
+
+func parseSemver(s string) [3]int {
+	s = strings.TrimPrefix(strings.TrimSpace(s), "v")
+	if idx := strings.IndexAny(s, " -+"); idx != -1 {
+		s = s[:idx]
+	}
+	parts := strings.Split(s, ".")
+	var out [3]int
+	for i := 0; i < len(parts) && i < 3; i++ {
+		n, _ := strconv.Atoi(parts[i])
+		out[i] = n
+	}
+	return out
+}
+
 func maxInt(a, b int) int {
 	if a > b {
 		return a

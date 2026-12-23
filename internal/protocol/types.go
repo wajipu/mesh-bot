@@ -189,6 +189,7 @@ type ThreadMessage struct {
 type TeamSettings struct {
 	StageFilter  string            `json:"stage_filter,omitempty"`
 	FeishuChatID string            `json:"feishu_chat_id,omitempty"`
+	MinVersion   string            `json:"min_version,omitempty"`   // Hub-enforced minimum version; older Release clients auto-update immediately
 	IssueThreads map[string]string `json:"issue_threads,omitempty"` // serialNumber (e.g. UVUN-1901) -> Feishu root message_id (om_xxx)
 }
 

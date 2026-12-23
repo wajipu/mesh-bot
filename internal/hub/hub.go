@@ -277,6 +277,9 @@ func (h *Hub) SetTeamSettings(ts protocol.TeamSettings) {
 	if ts.FeishuChatID != "" {
 		h.teamSettings.FeishuChatID = ts.FeishuChatID
 	}
+	if ts.MinVersion != "" {
+		h.teamSettings.MinVersion = ts.MinVersion
+	}
 	if len(ts.IssueThreads) > 0 {
 		if h.teamSettings.IssueThreads == nil {
 			h.teamSettings.IssueThreads = make(map[string]string)
@@ -290,6 +293,7 @@ func (h *Hub) SetTeamSettings(ts protocol.TeamSettings) {
 	cp := protocol.TeamSettings{
 		StageFilter:  h.teamSettings.StageFilter,
 		FeishuChatID: h.teamSettings.FeishuChatID,
+		MinVersion:   h.teamSettings.MinVersion,
 	}
 	if len(h.teamSettings.IssueThreads) > 0 {
 		cp.IssueThreads = make(map[string]string, len(h.teamSettings.IssueThreads))
@@ -358,10 +362,11 @@ func (h *Hub) StateSnapshot() protocol.HubState {
 	conflicts := append([]protocol.ConflictReport(nil), h.conflicts...)
 	threads := append([]protocol.ThreadMessage(nil), h.threadMessages...)
 	var ts *protocol.TeamSettings
-	if h.teamSettings.StageFilter != "" || h.teamSettings.FeishuChatID != "" || len(h.teamSettings.IssueThreads) > 0 {
+	if h.teamSettings.StageFilter != "" || h.teamSettings.FeishuChatID != "" || h.teamSettings.MinVersion != "" || len(h.teamSettings.IssueThreads) > 0 {
 		cp := protocol.TeamSettings{
 			StageFilter:  h.teamSettings.StageFilter,
 			FeishuChatID: h.teamSettings.FeishuChatID,
+			MinVersion:   h.teamSettings.MinVersion,
 		}
 		if len(h.teamSettings.IssueThreads) > 0 {
 			cp.IssueThreads = make(map[string]string, len(h.teamSettings.IssueThreads))
@@ -643,7 +648,9 @@ func (h *Hub) handlePublishConflict(w http.ResponseWriter, r *http.Request) {
 	pairKey := canonicalConflictPairKey(rep)
 	existingThread := h.conflictThreads[pairKey]
 	shouldNotify := false
-	if fc != nil && fc.ShouldNotifyConflict(rep) && !h.notifiedIDs[rep.ReportID] {
+	// Drop legacy pre-v0.1.19 same-branch massive false-positive floods from outdated clients
+	isLegacySameBranchFlood := rep.SourceBranch != "" && rep.SourceBranch == rep.TargetBranch && len(rep.TextConflicts) > 20
+	if !isLegacySameBranchFlood && fc != nil && fc.ShouldNotifyConflict(rep) && !h.notifiedIDs[rep.ReportID] {
 		lastSent := h.conflictLastSent[pairKey]
 		// Strict anti-spam: at most 1 Feishu alert per (repo, peer pair) every 30 minutes,
 		// and subsequent alerts ALWAYS reply inside the existing topic thread (never spam new topics).
