@@ -9,25 +9,38 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	lark "github.com/larksuite/oapi-sdk-go/v3"
+	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
+	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
+	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
+	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
+	larkws "github.com/larksuite/oapi-sdk-go/v3/ws"
+
 	"mesh-bot/internal/protocol"
 )
 
-// FeishuConfig configures the Feishu group custom webhook bot for multi-person coordination.
+// FeishuConfig configures Feishu group notifications & interactive callbacks for multi-person coordination.
+// Supports both Enterprise Self-Built App Bot (AppID + AppSecret + ChatID, with WebSocket button callbacks)
+// and simple Custom Group Webhook (WebhookURL + optional Secret).
 // Single-person review reminders stay in the local status bar and are NOT sent to Feishu.
 type FeishuConfig struct {
 	Enabled             bool   `json:"enabled"`
-	WebhookURL          string `json:"webhook_url"`
-	Secret              string `json:"secret,omitempty"` // Optional Feishu webhook signature secret
+	AppID               string `json:"app_id,omitempty"`
+	AppSecret           string `json:"app_secret,omitempty"`
+	ChatID              string `json:"chat_id,omitempty"`
+	WebhookURL          string `json:"webhook_url,omitempty"`
+	Secret              string `json:"secret,omitempty"` // Optional custom webhook signature secret
 	NotifyConflicts     bool   `json:"notify_conflicts"`
 	NotifyNeedsDecision bool   `json:"notify_needs_decision"`
 }
 
-// DefaultFeishuConfig returns default Feishu routing settings (disabled until webhook_url is configured).
+// DefaultFeishuConfig returns default Feishu routing settings.
 func DefaultFeishuConfig() FeishuConfig {
 	return FeishuConfig{
 		Enabled:             false,
@@ -36,21 +49,50 @@ func DefaultFeishuConfig() FeishuConfig {
 	}
 }
 
-// FeishuClient sends interactive cards to a Feishu group webhook.
+// BotCallbacks bridges Feishu interactive card buttons & @mentions back to the MeshBot Hub.
+type BotCallbacks struct {
+	GetStatusText   func() string
+	TriggerRecheck  func() int
+	ResolveConflict func(reportID, operator string)
+	ResolveDecision func(reportID, decision, operator string)
+}
+
+// FeishuClient sends interactive cards and optionally runs a WebSocket long-connection listener.
 type FeishuClient struct {
 	cfg        FeishuConfig
 	httpClient *http.Client
+	sdkClient  *lark.Client
 }
 
-// NewFeishuClient constructs a FeishuClient. Returns nil if disabled or missing URL.
+// NewFeishuClient constructs a FeishuClient. Returns nil if disabled or neither App nor Webhook is configured.
 func NewFeishuClient(cfg FeishuConfig) *FeishuClient {
-	if !cfg.Enabled || strings.TrimSpace(cfg.WebhookURL) == "" {
+	if !cfg.Enabled {
 		return nil
+	}
+	hasApp := strings.TrimSpace(cfg.AppID) != "" && strings.TrimSpace(cfg.AppSecret) != ""
+	hasWebhook := strings.TrimSpace(cfg.WebhookURL) != ""
+	if !hasApp && !hasWebhook {
+		return nil
+	}
+	var sdk *lark.Client
+	if hasApp {
+		sdk = lark.NewClient(strings.TrimSpace(cfg.AppID), strings.TrimSpace(cfg.AppSecret))
 	}
 	return &FeishuClient{
 		cfg:        cfg,
-		httpClient: &http.Client{Timeout: 10 * time.Second},
+		httpClient: &http.Client{Timeout: 12 * time.Second},
+		sdkClient:  sdk,
 	}
+}
+
+// IsAppMode reports whether Enterprise App Bot mode (with interactive buttons & WS callbacks) is active.
+func (c *FeishuClient) IsAppMode() bool {
+	return c != nil && c.sdkClient != nil && strings.TrimSpace(c.cfg.ChatID) != ""
+}
+
+// HasAppCredentials reports whether AppID and AppSecret are configured.
+func (c *FeishuClient) HasAppCredentials() bool {
+	return c != nil && c.sdkClient != nil
 }
 
 // Config returns the active FeishuConfig.
@@ -78,6 +120,145 @@ func (c *FeishuClient) ShouldNotifyReview(rep protocol.ReviewReport) bool {
 		return false
 	}
 	return rep.Status == protocol.ReviewNeedsDecision
+}
+
+// StartLongConnection starts the Feishu WebSocket long-connection event & card-action receiver.
+// No public IP or domain is required. Runs in background until ctx is canceled.
+func (c *FeishuClient) StartLongConnection(ctx context.Context, cb BotCallbacks) {
+	if !c.HasAppCredentials() {
+		return
+	}
+	eventHandler := dispatcher.NewEventDispatcher("", "").
+		OnP2CardActionTrigger(func(evCtx context.Context, event *callback.CardActionTriggerEvent) (*callback.CardActionTriggerResponse, error) {
+			return c.handleCardAction(event, cb)
+		}).
+		OnP2MessageReceiveV1(func(evCtx context.Context, event *larkim.P2MessageReceiveV1) error {
+			return c.handleMessage(evCtx, event, cb)
+		})
+
+	wsClient := larkws.NewClient(
+		strings.TrimSpace(c.cfg.AppID),
+		strings.TrimSpace(c.cfg.AppSecret),
+		larkws.WithEventHandler(eventHandler),
+		larkws.WithLogLevel(larkcore.LogLevelWarn),
+	)
+
+	go func() {
+		log.Printf("[feishu] starting WebSocket long-connection for app %s", c.cfg.AppID)
+		if err := wsClient.Start(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("[feishu] WebSocket long-connection stopped: %v", err)
+		}
+	}()
+}
+
+func (c *FeishuClient) handleCardAction(event *callback.CardActionTriggerEvent, cb BotCallbacks) (*callback.CardActionTriggerResponse, error) {
+	if event == nil || event.Event == nil || event.Event.Action == nil {
+		return &callback.CardActionTriggerResponse{}, nil
+	}
+	vals := event.Event.Action.Value
+	action, _ := vals["action"].(string)
+	reportID, _ := vals["report_id"].(string)
+	title, _ := vals["title"].(string)
+	body, _ := vals["body"].(string)
+	operator := "队友"
+	if event.Event.Operator != nil && event.Event.Operator.OpenID != "" {
+		operator = event.Event.Operator.OpenID
+	}
+
+	switch action {
+	case "resolve_conflict":
+		if cb.ResolveConflict != nil {
+			cb.ResolveConflict(reportID, operator)
+		}
+		updatedCard := buildCardMap(
+			"✅ 冲突已对齐处理",
+			"green",
+			body+"\n\n---\n**处理状态**：已在飞书群确认对齐（不再告警）",
+			nil,
+		)
+		return &callback.CardActionTriggerResponse{
+			Toast: &callback.Toast{Type: "success", Content: "已标记该冲突为已对齐"},
+			Card:  &callback.Card{Type: "raw", Data: updatedCard},
+		}, nil
+
+	case "recheck_all":
+		count := 0
+		if cb.TriggerRecheck != nil {
+			count = cb.TriggerRecheck()
+		}
+		return &callback.CardActionTriggerResponse{
+			Toast: &callback.Toast{Type: "info", Content: fmt.Sprintf("已触发全员重新冲突检测（%d 份快照）", count)},
+		}, nil
+
+	case "approve_decision":
+		if cb.ResolveDecision != nil {
+			cb.ResolveDecision(reportID, "approved", operator)
+		}
+		updatedCard := buildCardMap(
+			"✅ 已拍板通过："+title,
+			"green",
+			body+"\n\n---\n**拍板结果**：✅ 团队已确认通过",
+			nil,
+		)
+		return &callback.CardActionTriggerResponse{
+			Toast: &callback.Toast{Type: "success", Content: "已拍板通过"},
+			Card:  &callback.Card{Type: "raw", Data: updatedCard},
+		}, nil
+
+	case "reject_decision":
+		if cb.ResolveDecision != nil {
+			cb.ResolveDecision(reportID, "rejected", operator)
+		}
+		updatedCard := buildCardMap(
+			"🔧 已退回修改："+title,
+			"red",
+			body+"\n\n---\n**拍板结果**：🔧 需调整方案后再提交",
+			nil,
+		)
+		return &callback.CardActionTriggerResponse{
+			Toast: &callback.Toast{Type: "warning", Content: "已标记为退回修改"},
+			Card:  &callback.Card{Type: "raw", Data: updatedCard},
+		}, nil
+	}
+
+	return &callback.CardActionTriggerResponse{
+		Toast: &callback.Toast{Type: "info", Content: "已收到操作"},
+	}, nil
+}
+
+func (c *FeishuClient) handleMessage(ctx context.Context, event *larkim.P2MessageReceiveV1, cb BotCallbacks) error {
+	if event == nil || event.Event == nil || event.Event.Message == nil {
+		return nil
+	}
+	msg := event.Event.Message
+	if msg.ChatId == nil || msg.Content == nil {
+		return nil
+	}
+	chatID := *msg.ChatId
+
+	var contentObj struct {
+		Text string `json:"text"`
+	}
+	_ = json.Unmarshal([]byte(*msg.Content), &contentObj)
+	text := strings.ToLower(strings.TrimSpace(contentObj.Text))
+
+	switch {
+	case strings.Contains(text, "重检") || strings.Contains(text, "检测") || strings.Contains(text, "check"):
+		count := 0
+		if cb.TriggerRecheck != nil {
+			count = cb.TriggerRecheck()
+		}
+		return c.sendCardToChat(ctx, chatID, "🔄 已触发全员冲突重检", "blue",
+			fmt.Sprintf("Hub 已向所有在线队友重新广播 **%d** 份最新快照，如有冲突将自动推送到本群。", count), nil)
+
+	case strings.Contains(text, "状态") || strings.Contains(text, "status") || strings.Contains(text, "冲突") || strings.Contains(text, "在线"):
+		summary := "当前暂无在线节点"
+		if cb.GetStatusText != nil {
+			summary = cb.GetStatusText()
+		}
+		return c.sendCardToChat(ctx, chatID, "📡 MeshBot 内网协同状态", "blue", summary, nil)
+	}
+	return nil
 }
 
 // SendConflictCard pushes a structured interactive card for a cross-peer conflict.
@@ -116,7 +297,34 @@ func (c *FeishuClient) SendConflictCard(ctx context.Context, rep protocol.Confli
 	}
 
 	title := fmt.Sprintf("⚠️ 跨人代码冲突：%s ↔ %s", rep.SourceName, rep.TargetName)
-	return c.sendCard(ctx, title, template, b.String())
+	md := b.String()
+
+	var actions []any
+	if c.IsAppMode() {
+		actions = []any{
+			map[string]any{
+				"tag":  "button",
+				"type": "primary",
+				"text": map[string]any{"tag": "plain_text", "content": "✅ 已对齐处理"},
+				"value": map[string]any{
+					"action":    "resolve_conflict",
+					"report_id": rep.ReportID,
+					"title":     title,
+					"body":      md,
+				},
+			},
+			map[string]any{
+				"tag":  "button",
+				"type": "default",
+				"text": map[string]any{"tag": "plain_text", "content": "🔄 重新全员检测"},
+				"value": map[string]any{
+					"action":    "recheck_all",
+					"report_id": rep.ReportID,
+				},
+			},
+		}
+	}
+	return c.sendCard(ctx, title, template, md, actions)
 }
 
 // SendNeedsDecisionCard pushes a team-alignment card when a commit needs architectural/contract decision.
@@ -132,47 +340,95 @@ func (c *FeishuClient) SendNeedsDecisionCard(ctx context.Context, rep protocol.R
 		}
 	}
 	title := fmt.Sprintf("🤔 接口/口径需拍板：%s (%s)", rep.RepoName, rep.DisplayName)
-	return c.sendCard(ctx, title, "purple", b.String())
+	md := b.String()
+
+	var actions []any
+	if c.IsAppMode() {
+		actions = []any{
+			map[string]any{
+				"tag":  "button",
+				"type": "primary",
+				"text": map[string]any{"tag": "plain_text", "content": "✅ 拍板通过"},
+				"value": map[string]any{
+					"action":    "approve_decision",
+					"report_id": rep.ReportID,
+					"title":     rep.RepoName,
+					"body":      md,
+				},
+			},
+			map[string]any{
+				"tag":  "button",
+				"type": "danger",
+				"text": map[string]any{"tag": "plain_text", "content": "🔧 退回修改"},
+				"value": map[string]any{
+					"action":    "reject_decision",
+					"report_id": rep.ReportID,
+					"title":     rep.RepoName,
+					"body":      md,
+				},
+			},
+		}
+	}
+	return c.sendCard(ctx, title, "purple", md, actions)
 }
 
 // SendTestCard sends a connectivity verification card to the Feishu group.
 func (c *FeishuClient) SendTestCard(ctx context.Context, sender string) error {
-	md := fmt.Sprintf("发送节点：**%s**\n\n- 单人代码自检：仅在本机状态栏提醒，不打扰群聊\n- 多人跨分支冲突 / 需拍板事项：自动推送到本群协同", sender)
-	return c.sendCard(ctx, "✅ MeshBot 飞书群 Webhook 已连通", "green", md)
+	mode := "群自定义 Webhook（单向推送）"
+	var actions []any
+	if c.IsAppMode() {
+		mode = "飞书企业应用机器人（支持卡片按钮回调 + @指令长连接）"
+		actions = []any{
+			map[string]any{
+				"tag":  "button",
+				"type": "primary",
+				"text": map[string]any{"tag": "plain_text", "content": "🔄 测试按钮回调（触发重检）"},
+				"value": map[string]any{
+					"action": "recheck_all",
+				},
+			},
+		}
+	}
+	md := fmt.Sprintf("发送节点：**%s**\n接入模式：**%s**\n\n- 单人代码自检：仅在本机状态栏提醒，不打扰群聊\n- 多人跨分支冲突 / 需拍板事项：自动推送到本群协同", sender, mode)
+	return c.sendCard(ctx, "✅ MeshBot 飞书机器人已连通", "green", md, actions)
 }
 
-func (c *FeishuClient) sendCard(ctx context.Context, title, template, markdown string) error {
+func (c *FeishuClient) sendCard(ctx context.Context, title, template, markdown string, actions []any) error {
+	if c.IsAppMode() {
+		return c.sendCardToChat(ctx, strings.TrimSpace(c.cfg.ChatID), title, template, markdown, actions)
+	}
+	return c.sendViaWebhook(ctx, title, template, markdown)
+}
+
+func (c *FeishuClient) sendCardToChat(ctx context.Context, chatID, title, template, markdown string, actions []any) error {
+	cardBytes, err := json.Marshal(buildCardMap(title, template, markdown, actions))
+	if err != nil {
+		return err
+	}
+	req := larkim.NewCreateMessageReqBuilder().
+		ReceiveIdType("chat_id").
+		Body(larkim.NewCreateMessageReqBodyBuilder().
+			ReceiveId(chatID).
+			MsgType("interactive").
+			Content(string(cardBytes)).
+			Build()).
+		Build()
+
+	resp, err := c.sdkClient.Im.Message.Create(ctx, req)
+	if err != nil {
+		return fmt.Errorf("feishu app send failed: %w", err)
+	}
+	if !resp.Success() {
+		return fmt.Errorf("feishu app error code=%d msg=%s", resp.Code, resp.Msg)
+	}
+	return nil
+}
+
+func (c *FeishuClient) sendViaWebhook(ctx context.Context, title, template, markdown string) error {
 	payload := map[string]any{
 		"msg_type": "interactive",
-		"card": map[string]any{
-			"header": map[string]any{
-				"title": map[string]any{
-					"tag":     "plain_text",
-					"content": title,
-				},
-				"template": template,
-			},
-			"elements": []any{
-				map[string]any{
-					"tag": "div",
-					"text": map[string]any{
-						"tag":     "lark_md",
-						"content": markdown,
-					},
-				},
-				map[string]any{
-					"tag": "note",
-					"elements": []any{
-						map[string]any{
-							"tag":     "plain_text",
-							"content": "MeshBot 内网多人协同雷达 · " + time.Now().Format("15:04:05"),
-						},
-					},
-				},
-			},
-		},
+		"card":     buildCardMap(title, template, markdown, nil),
 	}
-
 	if secret := strings.TrimSpace(c.cfg.Secret); secret != "" {
 		ts := strconv.FormatInt(time.Now().Unix(), 10)
 		payload["timestamp"] = ts
@@ -208,8 +464,47 @@ func (c *FeishuClient) sendCard(ctx context.Context, title, template, markdown s
 	return nil
 }
 
-// GenFeishuSign computes Feishu custom bot HMAC-SHA256 signature per Feishu docs:
-// stringToSign = timestamp + "\n" + secret; hmac(key=stringToSign, msg="").
+func buildCardMap(title, template, markdown string, actions []any) map[string]any {
+	elements := []any{
+		map[string]any{
+			"tag": "div",
+			"text": map[string]any{
+				"tag":     "lark_md",
+				"content": markdown,
+			},
+		},
+	}
+	if len(actions) > 0 {
+		elements = append(elements, map[string]any{
+			"tag":     "action",
+			"actions": actions,
+		})
+	}
+	elements = append(elements, map[string]any{
+		"tag": "note",
+		"elements": []any{
+			map[string]any{
+				"tag":     "plain_text",
+				"content": "MeshBot 内网多人协同雷达 · " + time.Now().Format("15:04:05"),
+			},
+		},
+	})
+	return map[string]any{
+		"config": map[string]any{
+			"wide_screen_mode": true,
+		},
+		"header": map[string]any{
+			"title": map[string]any{
+				"tag":     "plain_text",
+				"content": title,
+			},
+			"template": template,
+		},
+		"elements": elements,
+	}
+}
+
+// GenFeishuSign computes Feishu custom bot HMAC-SHA256 signature.
 func GenFeishuSign(secret, timestamp string) string {
 	stringToSign := timestamp + "\n" + secret
 	mac := hmac.New(sha256.New, []byte(stringToSign))

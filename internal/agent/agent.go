@@ -150,20 +150,22 @@ func (a *Agent) UpdatePolicy(fn func(cfg *config.Config)) {
 	a.notifyUI(nil)
 }
 
-// TestFeishu sends a verification card to the configured Feishu group webhook.
+// TestFeishu sends a verification card to the configured Feishu group (App Bot or Webhook).
 func (a *Agent) TestFeishu(ctx context.Context) error {
 	a.mu.RLock()
 	fcfg := a.cfg.Feishu
 	name := a.cfg.DisplayName
 	a.mu.RUnlock()
 
-	if strings.TrimSpace(fcfg.WebhookURL) == "" {
-		return fmt.Errorf("尚未配置 feishu_webhook.webhook_url，请先在 ~/.mesh-bot/config.json 中填写飞书群机器人 Webhook 地址")
+	hasApp := strings.TrimSpace(fcfg.AppID) != "" && strings.TrimSpace(fcfg.AppSecret) != "" && strings.TrimSpace(fcfg.ChatID) != ""
+	hasWebhook := strings.TrimSpace(fcfg.WebhookURL) != ""
+	if !hasApp && !hasWebhook {
+		return fmt.Errorf("尚未配置飞书机器人：请在 ~/.mesh-bot/config.json 填写 feishu_webhook.app_id/app_secret/chat_id 或 webhook_url")
 	}
 	fcfg.Enabled = true
 	client := notify.NewFeishuClient(fcfg)
 	if err := client.SendTestCard(ctx, name); err != nil {
-		a.addLog("❌ 飞书群 Webhook 测试发送失败: %v", err)
+		a.addLog("❌ 飞书群通知测试发送失败: %v", err)
 		return err
 	}
 	a.addLog("✅ 已向飞书群发送测试卡片")

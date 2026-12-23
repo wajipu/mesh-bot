@@ -34,8 +34,9 @@ type Hub struct {
 	reviews     []protocol.ReviewReport
 	conflicts   []protocol.ConflictReport
 	subscribers map[*sseClient]struct{}
-	feishu      *notify.FeishuClient
-	notifiedIDs map[string]bool
+	feishu       *notify.FeishuClient
+	feishuCancel context.CancelFunc
+	notifiedIDs  map[string]bool
 
 	server *http.Server
 }
@@ -50,11 +51,122 @@ func New() *Hub {
 	}
 }
 
-// SetFeishu configures an optional Feishu group webhook for multi-person coordination events.
+// SetFeishu configures an optional Feishu bot (App long-connection or Webhook) for multi-person coordination.
 func (h *Hub) SetFeishu(client *notify.FeishuClient) {
 	h.mu.Lock()
+	if h.feishuCancel != nil {
+		h.feishuCancel()
+		h.feishuCancel = nil
+	}
 	h.feishu = client
+	if client != nil && client.HasAppCredentials() {
+		wsCtx, cancel := context.WithCancel(context.Background())
+		h.feishuCancel = cancel
+		h.mu.Unlock()
+		client.StartLongConnection(wsCtx, notify.BotCallbacks{
+			GetStatusText:   h.formatStatusForFeishu,
+			TriggerRecheck:  h.BroadcastAllSnapshots,
+			ResolveConflict: h.ResolveConflict,
+			ResolveDecision: h.ResolveDecision,
+		})
+		return
+	}
 	h.mu.Unlock()
+}
+
+// BroadcastAllSnapshots re-broadcasts all cached snapshots to online peers for re-check.
+func (h *Hub) BroadcastAllSnapshots() int {
+	h.mu.RLock()
+	snaps := make([]protocol.ChangeSnapshot, 0, len(h.snapshots))
+	for _, s := range h.snapshots {
+		snaps = append(snaps, s)
+	}
+	h.mu.RUnlock()
+	for _, snap := range snaps {
+		h.broadcast(protocol.HubEvent{
+			Type:      protocol.EventSnapshotBroadcast,
+			Timestamp: time.Now().UTC(),
+			Payload:   snap,
+		}, snap.PeerID)
+	}
+	return len(snaps)
+}
+
+// ResolveConflict marks a conflict report as resolved/clean after team confirmation in Feishu.
+func (h *Hub) ResolveConflict(reportID, operator string) {
+	h.mu.Lock()
+	var updated *protocol.ConflictReport
+	for i := range h.conflicts {
+		if h.conflicts[i].ReportID == reportID {
+			h.conflicts[i].Status = protocol.ConflictClean
+			h.conflicts[i].Summary = "已在飞书群确认对齐：" + h.conflicts[i].Summary
+			cp := h.conflicts[i]
+			updated = &cp
+			break
+		}
+	}
+	h.mu.Unlock()
+	if updated != nil {
+		h.broadcast(protocol.HubEvent{
+			Type:      protocol.EventConflictReport,
+			Timestamp: time.Now().UTC(),
+			Payload:   *updated,
+		}, "")
+	}
+}
+
+// ResolveDecision updates a NEEDS_DECISION review report after team approval/rejection in Feishu.
+func (h *Hub) ResolveDecision(reportID, decision, operator string) {
+	h.mu.Lock()
+	var updated *protocol.ReviewReport
+	for i := range h.reviews {
+		if h.reviews[i].ReportID == reportID {
+			if decision == "approved" {
+				h.reviews[i].Status = protocol.ReviewPass
+				h.reviews[i].Summary = "已拍板通过：" + h.reviews[i].Summary
+			} else {
+				h.reviews[i].Status = protocol.ReviewIssues
+				h.reviews[i].Summary = "已退回修改：" + h.reviews[i].Summary
+			}
+			cp := h.reviews[i]
+			updated = &cp
+			break
+		}
+	}
+	h.mu.Unlock()
+	if updated != nil {
+		h.broadcast(protocol.HubEvent{
+			Type:      protocol.EventReviewReport,
+			Timestamp: time.Now().UTC(),
+			Payload:   *updated,
+		}, "")
+	}
+}
+
+func (h *Hub) formatStatusForFeishu() string {
+	st := h.StateSnapshot()
+	var b fmt.Stringer
+	_ = b
+	out := fmt.Sprintf("**在线队友**：%d 人\n", len(st.Peers))
+	for _, p := range st.Peers {
+		icon := "⚪"
+		if p.Online {
+			icon = "🟢"
+		}
+		repoDesc := "暂无监听项目"
+		if len(p.Repos) > 0 {
+			repoDesc = fmt.Sprintf("`%s @ %s`", p.Repos[0].RepoName, p.Repos[0].Branch)
+		}
+		out += fmt.Sprintf("- %s **%s**：%s\n", icon, p.DisplayName, repoDesc)
+	}
+	activeConflicts := 0
+	for _, c := range st.Conflicts {
+		if c.Status == protocol.ConflictText || c.Status == protocol.ConflictSemantic || c.Status == protocol.ConflictBoth {
+			activeConflicts++
+		}
+	}
+	out += fmt.Sprintf("\n**当前待处理冲突**：%d 项", activeConflicts)
+	return out
 }
 
 // Handler returns the HTTP handler for the Hub (useful for httptest as well as production).
@@ -89,6 +201,12 @@ func (h *Hub) Start(addr string) (string, error) {
 
 // Shutdown stops the Hub gracefully.
 func (h *Hub) Shutdown(ctx context.Context) error {
+	h.mu.Lock()
+	if h.feishuCancel != nil {
+		h.feishuCancel()
+		h.feishuCancel = nil
+	}
+	h.mu.Unlock()
 	if h.server == nil {
 		return nil
 	}

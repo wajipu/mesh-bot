@@ -96,6 +96,9 @@ func loadAndApplyFlags(fs *flag.FlagSet, args []string) (*config.Config, string,
 	effort := fs.String("effort", "", "推理强度（low|medium|high）")
 	feishuURL := fs.String("feishu-webhook", "", "飞书群自定义机器人 Webhook URL（仅推送多人冲突与需拍板事项）")
 	feishuSecret := fs.String("feishu-secret", "", "可选：飞书群机器人签名校验 Secret")
+	feishuAppID := fs.String("feishu-app-id", "", "飞书企业自建应用 App ID（支持卡片按钮回调与长连接）")
+	feishuAppSecret := fs.String("feishu-app-secret", "", "飞书企业自建应用 App Secret")
+	feishuChatID := fs.String("feishu-chat-id", "", "飞书目标群聊 Chat ID（oc_xxx）")
 	repoPath := fs.String("repo", "", "添加要监听的本地 Git 仓库路径")
 	_ = fs.Parse(args)
 
@@ -145,6 +148,20 @@ func loadAndApplyFlags(fs *flag.FlagSet, args []string) (*config.Config, string,
 		cfg.Feishu.Secret = strings.TrimSpace(*feishuSecret)
 		changed = true
 	}
+	if *feishuAppID != "" {
+		cfg.Feishu.AppID = strings.TrimSpace(*feishuAppID)
+		cfg.Feishu.Enabled = true
+		changed = true
+	}
+	if *feishuAppSecret != "" {
+		cfg.Feishu.AppSecret = strings.TrimSpace(*feishuAppSecret)
+		cfg.Feishu.Enabled = true
+		changed = true
+	}
+	if *feishuChatID != "" {
+		cfg.Feishu.ChatID = strings.TrimSpace(*feishuChatID)
+		changed = true
+	}
 	if changed {
 		_ = config.Save(*cfgPath, cfg)
 	}
@@ -175,18 +192,24 @@ func runHub(args []string) {
 	listen := fs.String("listen", ":19810", "Hub 监听地址")
 	feishuURL := fs.String("feishu-webhook", "", "飞书群自定义机器人 Webhook URL")
 	feishuSecret := fs.String("feishu-secret", "", "可选：飞书群机器人签名校验 Secret")
+	feishuAppID := fs.String("feishu-app-id", "", "飞书自建应用 App ID")
+	feishuAppSecret := fs.String("feishu-app-secret", "", "飞书自建应用 App Secret")
+	feishuChatID := fs.String("feishu-chat-id", "", "飞书目标群聊 Chat ID")
 	_ = fs.Parse(args)
 
 	h := hub.New()
-	if strings.TrimSpace(*feishuURL) != "" {
+	if strings.TrimSpace(*feishuURL) != "" || (strings.TrimSpace(*feishuAppID) != "" && strings.TrimSpace(*feishuAppSecret) != "") {
 		h.SetFeishu(notify.NewFeishuClient(notify.FeishuConfig{
 			Enabled:             true,
+			AppID:               strings.TrimSpace(*feishuAppID),
+			AppSecret:           strings.TrimSpace(*feishuAppSecret),
+			ChatID:              strings.TrimSpace(*feishuChatID),
 			WebhookURL:          strings.TrimSpace(*feishuURL),
 			Secret:              strings.TrimSpace(*feishuSecret),
 			NotifyConflicts:     true,
 			NotifyNeedsDecision: true,
 		}))
-		log.Printf("已启用飞书群多人协调 Webhook 通知")
+		log.Printf("已启用飞书群多人协调机器人通知")
 	}
 	bound, err := h.Start(*listen)
 	if err != nil {
