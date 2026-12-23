@@ -51,6 +51,7 @@ type Agent struct {
 	pendingFP     map[string]string
 	pendingSince  map[string]time.Time
 	activeReviews map[string]inFlightReview // repoID -> currently running self-review
+	repoSessions  map[string]string         // repoPath -> last bound agent_session (e.g. agy:<id>)
 	repoIDToPath  map[string]string
 	onUpdate      UpdateHandler
 	cancel        context.CancelFunc
@@ -92,6 +93,7 @@ func New(cfg *config.Config, cfgPath string) *Agent {
 		pendingFP:     make(map[string]string),
 		pendingSince:  make(map[string]time.Time),
 		activeReviews: make(map[string]inFlightReview),
+		repoSessions:  make(map[string]string),
 		repoIDToPath:  make(map[string]string),
 		state: protocol.HubState{
 			HubURL:    cfg.HubURL,
@@ -616,6 +618,7 @@ func (a *Agent) ScanAndPublishRepo(ctx context.Context, rc config.RepoConfig, fo
 	a.lastFP[state.RepoPath] = state.Fingerprint
 	peerID := a.cfg.PeerID
 	displayName := a.cfg.DisplayName
+	boundSession := a.repoSessions[state.RepoPath]
 	a.mu.Unlock()
 
 	snap := protocol.ChangeSnapshot{
@@ -629,6 +632,7 @@ func (a *Agent) ScanAndPublishRepo(ctx context.Context, rc config.RepoConfig, fo
 		HeadCommit:    state.HeadCommit,
 		IsWIP:         state.IsDirty,
 		CommitMessage: state.CommitMessage,
+		AgentSession:  boundSession,
 		ChangedFiles:  state.ChangedFiles,
 		Diff:          state.Diff,
 		Fingerprint:   state.Fingerprint,
@@ -694,16 +698,17 @@ func (a *Agent) runSelfReview(ctx context.Context, repoPath string, snap protoco
 	prov := a.ResolvedAIProvider()
 
 	running := protocol.ReviewReport{
-		ReportID:    reportID,
-		SnapshotID:  snap.SnapshotID,
-		PeerID:      snap.PeerID,
-		DisplayName: snap.DisplayName,
-		RepoID:      snap.RepoID,
-		RepoName:    snap.RepoName,
-		Branch:      snap.Branch,
-		HeadCommit:  snap.HeadCommit,
-		IsWIP:       snap.IsWIP,
-		Status:      protocol.ReviewRunning,
+		ReportID:     reportID,
+		SnapshotID:   snap.SnapshotID,
+		PeerID:       snap.PeerID,
+		DisplayName:  snap.DisplayName,
+		RepoID:       snap.RepoID,
+		RepoName:     snap.RepoName,
+		Branch:       snap.Branch,
+		HeadCommit:   snap.HeadCommit,
+		IsWIP:        snap.IsWIP,
+		AgentSession: snap.AgentSession,
+		Status:       protocol.ReviewRunning,
 		Stage:       fmt.Sprintf("调用 %s 审查中...", prov),
 		Summary:     fmt.Sprintf("%s 的 Bot (%s) 正在审查 %d 个改动文件...", snap.DisplayName, prov, len(snap.ChangedFiles)),
 		Provider:    prov,
@@ -1512,21 +1517,59 @@ func (a *Agent) startLocalAPI(addr string) error {
 	})
 	mux.HandleFunc("/api/v1/trigger/commit", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			RepoPath string `json:"repo_path"`
+			RepoPath     string `json:"repo_path"`
+			AgentSession string `json:"agent_session"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		a.mu.RLock()
+		a.mu.Lock()
 		repos := append([]config.RepoConfig(nil), a.cfg.Repos...)
-		a.mu.RUnlock()
+		if strings.TrimSpace(req.AgentSession) != "" {
+			for _, rc := range repos {
+				if req.RepoPath == "" || rc.Path == req.RepoPath {
+					a.repoSessions[rc.Path] = strings.TrimSpace(req.AgentSession)
+				}
+			}
+		}
+		a.mu.Unlock()
 		triggered := 0
 		for _, rc := range repos {
+			if !rc.IsEnabled() {
+				continue
+			}
 			if req.RepoPath == "" || rc.Path == req.RepoPath {
 				go a.ScanAndPublishRepo(context.Background(), rc, true)
 				triggered++
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "triggered": triggered})
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "async": true, "triggered": triggered})
+	})
+	mux.HandleFunc("/api/v1/trigger/autofix", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ReportID string `json:"report_id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if err := a.TriggerAutoFix(context.Background(), req.ReportID); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "async": true, "report_id": req.ReportID})
+	})
+	mux.HandleFunc("/api/v1/conflicts/resolve", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ReportID string `json:"report_id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		a.mu.RLock()
+		eh := a.embeddedHub
+		selfName := a.cfg.DisplayName
+		a.mu.RUnlock()
+		if eh != nil && req.ReportID != "" {
+			eh.ResolveConflict(req.ReportID, selfName)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 	})
 	mux.HandleFunc("/api/v1/trigger/check-all", func(w http.ResponseWriter, r *http.Request) {
 		go a.TriggerAllReviews(context.Background())

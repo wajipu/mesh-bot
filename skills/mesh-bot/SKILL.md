@@ -24,7 +24,25 @@ curl -sS http://127.0.0.1:19820/api/v1/state
 - 拿到 `conflicts` 中 `status` 为 `text_conflict` / `semantic_conflict` / `both` 的条目后，优先向用户指出**冲突队友、分支、具体文件/接口**，并结合 `fix_prompt` 直接提出或执行适配方案。
 - 拿到 `reviews` 中 `status` 为 `issues`（需修改）或 `needs_decision`（需拍板）的条目后，逐项定位修复或请用户拍板。
 
-## 2. 手动触发自检与全员碰撞
+## 2. 异步 MCP Server 与原会话恢复（推荐接入本地 Agent）
+
+MeshBot 内置纯 Go stdio MCP Server（默认所有触发类工具均为**异步秒返 `wait=false`**，不阻塞 Agent 当前轮次）：
+
+```json
+{
+  "mcpServers": {
+    "mesh-bot": {
+      "command": "/Users/wajipu/Documents/company_project/mesh-bot/bin/mesh-bot",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+- 暴露工具：`mesh_status`、`mesh_review_local(repo_path, agent_session, wait=false)`、`mesh_check_conflicts(wait=false)`、`mesh_trigger_autofix(report_id)`、`mesh_resolve_conflict(report_id)`。
+- 传入 `agent_session`（如 `agy:<id>` / `claude:<id>` / `codex:<id>`）后，`auto_fix` Loop 会优先 `resume` 原会话上下文原地修复，失败时自动兜底新开本地 CLI。
+
+## 3. 手动触发自检与全员碰撞
 
 ```bash
 # 触发当前仓库或全部监听仓库的自检 + 全员冲突广播

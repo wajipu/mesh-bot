@@ -18,6 +18,7 @@ import (
 	"mesh-bot/internal/agent"
 	"mesh-bot/internal/config"
 	"mesh-bot/internal/hub"
+	"mesh-bot/internal/mcp"
 	"mesh-bot/internal/notify"
 	"mesh-bot/internal/protocol"
 	"mesh-bot/internal/trayapp"
@@ -56,6 +57,8 @@ func main() {
 		runUpdate()
 	case "yunxiao":
 		runYunxiao(args)
+	case "mcp":
+		runMCP(args)
 	case "-h", "--help", "help":
 		printUsage()
 	default:
@@ -85,6 +88,7 @@ func printUsage() {
   mesh-bot update             检查并拉取最新代码重新编译 MeshBot.app
   mesh-bot yunxiao repos      通过本机 aliyun CLI 列出云效代码库及本机克隆匹配
   mesh-bot yunxiao branches   查询指定云效仓库最新活跃分支与提交记录
+  mesh-bot mcp                启动异步 stdio MCP Server（供 agy/claude/codex/opencode 接入）
   mesh-bot version            显示当前版本与 Commit SHA
 
 常用示例:
@@ -339,6 +343,21 @@ func runTrigger(args []string) {
 	}
 	defer resp.Body.Close()
 	fmt.Println("已触发 MeshBot 自检与全员冲突检测。")
+}
+
+func runMCP(args []string) {
+	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
+	cfgPath := fs.String("config", config.DefaultPath(), "配置文件路径")
+	_ = fs.Parse(args)
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		log.Fatalf("加载配置失败: %v", err)
+	}
+	srv := mcp.NewServer(cfg.LocalAPIAddr, cfg.HubURL)
+	if err := srv.ServeStdio(context.Background()); err != nil {
+		log.Fatalf("MCP stdio server error: %v", err)
+	}
 }
 
 func runYunxiao(args []string) {

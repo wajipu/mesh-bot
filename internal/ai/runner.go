@@ -283,6 +283,8 @@ func (r *Runner) CheckSemanticConflict(ctx context.Context, repoPath string, inc
 }
 
 // AutoFix invokes the developer's local AI CLI in workspace-write mode to fix issues found during self-review.
+// If rep.AgentSession (e.g. "agy:<id>", "claude:<id>", "codex:<id>") is present, it attempts to resume
+// the originating agent session first and seamlessly falls back to a fresh local CLI session on failure.
 func (r *Runner) AutoFix(ctx context.Context, repoPath string, rep protocol.ReviewReport, round, maxRounds int, onLine LineCallback) (string, string, error) {
 	prov := r.ResolvedProvider()
 	if prov == "disabled" || prov == "mock" {
@@ -310,11 +312,107 @@ func (r *Runner) AutoFix(ctx context.Context, repoPath string, rep protocol.Revi
 修改完成后，请简要总结你修改了哪些文件、如何修复，并确保代码可通过基础编译/语法检查。`,
 		round, maxRounds, rep.Branch, rep.Summary, findingsText.String(), rep.FixPrompt)
 
+	if kind, sessID := parseAgentSession(rep.AgentSession); kind != "" && sessID != "" {
+		if onLine != nil {
+			onLine(fmt.Sprintf("[session] 尝试恢复原会话 %s:%s 原地修复...", kind, sessID))
+		}
+		if out, err := r.execResumeSession(ctx, kind, sessID, repoPath, prompt, onLine); err == nil {
+			return strings.TrimSpace(out), kind + ":resume", nil
+		} else if onLine != nil {
+			onLine(fmt.Sprintf("[session] 原会话恢复失败 (%v)，自动降级新开 %s 会话修复...", err, prov))
+		}
+	}
+
 	out, err := r.execCLIWrite(ctx, prov, repoPath, prompt, onLine)
 	if err != nil {
 		return "", prov, err
 	}
 	return strings.TrimSpace(out), prov, nil
+}
+
+func parseAgentSession(raw string) (kind, id string) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", ""
+	}
+	parts := strings.SplitN(s, ":", 2)
+	if len(parts) != 2 {
+		return "", ""
+	}
+	return strings.ToLower(strings.TrimSpace(parts[0])), strings.TrimSpace(parts[1])
+}
+
+func (r *Runner) execResumeSession(ctx context.Context, kind, sessID, workDir, prompt string, onLine LineCallback) (string, error) {
+	bin := r.ResolveBinary(kind)
+	if bin == "" {
+		return "", fmt.Errorf("未找到原会话 CLI: %s", kind)
+	}
+	timeout := r.opts.TimeoutSec
+	if timeout < 300 {
+		timeout = 300
+	}
+	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
+	defer cancel()
+
+	var cmd *exec.Cmd
+	switch kind {
+	case "agy":
+		args := []string{"--conversation", sessID, "-p", "--mode", "accept-edits", "--output-format", "text", "--disable-slash-commands"}
+		cmd = exec.CommandContext(runCtx, bin, args...)
+		cmd.Stdin = strings.NewReader(prompt)
+	case "claude":
+		args := []string{"--resume", sessID, "-p", "--permission-mode", "acceptEdits", "--output-format", "text"}
+		cmd = exec.CommandContext(runCtx, bin, args...)
+		cmd.Stdin = strings.NewReader(prompt)
+	case "codex":
+		args := []string{"exec", "resume", sessID, "-"}
+		cmd = exec.CommandContext(runCtx, bin, args...)
+		cmd.Stdin = strings.NewReader(prompt)
+	default:
+		return "", fmt.Errorf("暂不支持恢复 %s 会话", kind)
+	}
+
+	if workDir != "" {
+		cmd.Dir = workDir
+	}
+	cmd.Env = enrichedEnv()
+
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", err
+	}
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		return "", err
+	}
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+	var stdoutBuf, stderrBuf bytes.Buffer
+	var wg sync.WaitGroup
+	readStream := func(rc io.Reader, buf *bytes.Buffer) {
+		defer wg.Done()
+		sc := bufio.NewScanner(rc)
+		sc.Buffer(make([]byte, 32*1024), 2*1024*1024)
+		for sc.Scan() {
+			line := sc.Text()
+			buf.WriteString(line)
+			buf.WriteByte('\n')
+			if onLine != nil {
+				if trimmed := strings.TrimSpace(line); trimmed != "" {
+					onLine(trimmed)
+				}
+			}
+		}
+	}
+	wg.Add(2)
+	go readStream(stdoutPipe, &stdoutBuf)
+	go readStream(stderrPipe, &stderrBuf)
+	wg.Wait()
+	if err := cmd.Wait(); err != nil {
+		return "", fmt.Errorf("%s resume 失败: %w (%s)", kind, err, truncateDiff(strings.TrimSpace(stderrBuf.String()), 240))
+	}
+	return stdoutBuf.String(), nil
 }
 
 func (r *Runner) execCLIWrite(ctx context.Context, provider, workDir, prompt string, onLine LineCallback) (string, error) {

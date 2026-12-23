@@ -37,6 +37,7 @@ type ChangeSnapshot struct {
 	HeadCommit    string    `json:"head_commit"`
 	IsWIP         bool      `json:"is_wip"`
 	CommitMessage string    `json:"commit_message"`
+	AgentSession  string    `json:"agent_session,omitempty"` // e.g. agy:<id>, claude:<id>, codex:<id>
 	ChangedFiles  []string  `json:"changed_files"`
 	Diff          string    `json:"diff"`
 	Fingerprint   string    `json:"fingerprint"`
@@ -73,10 +74,11 @@ type ReviewReport struct {
 	DisplayName string       `json:"display_name"`
 	RepoID      string       `json:"repo_id"`
 	RepoName    string       `json:"repo_name"`
-	Branch      string       `json:"branch"`
-	HeadCommit  string       `json:"head_commit"`
-	IsWIP       bool         `json:"is_wip"`
-	Status      ReviewStatus `json:"status"`
+	Branch       string       `json:"branch"`
+	HeadCommit   string       `json:"head_commit"`
+	IsWIP        bool         `json:"is_wip"`
+	AgentSession string       `json:"agent_session,omitempty"`
+	Status       ReviewStatus `json:"status"`
 	Stage       string       `json:"stage,omitempty"`
 	LiveLines   []string     `json:"live_lines,omitempty"`
 	Summary     string       `json:"summary"`
