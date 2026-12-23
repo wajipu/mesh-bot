@@ -323,45 +323,105 @@ type IssueStageEvent struct {
 	ThreadRootID string // Optional existing Feishu root message_id (om_xxx); if set, replies inside that thread
 }
 
-// SendTaskTopicRoot creates a dedicated top-level Feishu topic card for a task (1 task = 1 thread),
-// returning its root message_id (om_xxx) so all AI Bots and teammates follow up inside the thread.
+// SendTaskTopicRoot creates a clean Feishu Topic (post/text root + immediate thread starter)
+// so Feishu renders it in the native Topic box style: task title on top, AI & teammate replies underneath.
 func (c *FeishuClient) SendTaskTopicRoot(ctx context.Context, ev IssueStageEvent) (string, error) {
 	var b strings.Builder
-	fmt.Fprintf(&b, "**任务**：`%s` %s\n", ev.SerialNumber, ev.Subject)
+	fmt.Fprintf(&b, "**%s · %s**", ev.SerialNumber, ev.Subject)
 	if ev.Assignee != "" {
-		fmt.Fprintf(&b, "**负责人**：%s\n", ev.Assignee)
+		fmt.Fprintf(&b, "\n负责人：%s", ev.Assignee)
 	}
 	if ev.RepoName != "" {
 		if ev.Branch != "" {
-			fmt.Fprintf(&b, "**代码仓**：`%s` @ `%s`\n", ev.RepoName, ev.Branch)
+			fmt.Fprintf(&b, " · 代码仓：`%s @ %s`", ev.RepoName, ev.Branch)
 		} else {
-			fmt.Fprintf(&b, "**代码仓**：`%s`\n", ev.RepoName)
+			fmt.Fprintf(&b, " · 代码仓：`%s`", ev.RepoName)
 		}
 	}
-	b.WriteString("\n*👇 后续 AI 审查、跨人冲突预警、阻塞确认、MR 进度及相关人员讨论均在本话题内跟进*")
-
-	var actions []any
 	if strings.TrimSpace(ev.WebURL) != "" {
-		actions = []any{
-			map[string]any{
-				"tag":  "button",
-				"type": "primary",
-				"text": map[string]any{"tag": "plain_text", "content": "打开云效工单"},
-				"url":  ev.WebURL,
-			},
-		}
+		fmt.Fprintf(&b, "\n云效工单：%s", strings.TrimSpace(ev.WebURL))
 	}
-	title := fmt.Sprintf("📌 任务话题 · %s", ev.SerialNumber)
-	rootID, err := c.sendCardReturningID(ctx, title, "indigo", b.String(), actions)
+
+	rootID, err := c.sendTopicPostReturningID(ctx, fmt.Sprintf("%s %s", ev.SerialNumber, ev.Subject), b.String())
 	if err != nil {
 		return "", err
 	}
 	// Immediately post a 1-line thread starter so Feishu renders it as an active Topic Thread right away
 	if rootID != "" {
-		starter := fmt.Sprintf("💬 已为 `%s` 开启任务话题，AI 审查、阻塞同步、MR 进度及相关人员讨论请直接在此回复。", ev.SerialNumber)
+		starter := fmt.Sprintf("话题已开启，AI 审查、阻塞同步、MR 进度及相关人员讨论请直接在此回复。")
 		_ = c.ReplyInThread(ctx, rootID, starter)
 	}
 	return rootID, nil
+}
+
+func (c *FeishuClient) sendTopicPostReturningID(ctx context.Context, title, markdown string) (string, error) {
+	chatID := strings.TrimSpace(c.cfg.ChatID)
+	if chatID != "" && (c.cfg.UseLarkCLI || !c.IsAppMode()) && resolveLarkCLIBin() != "" {
+		if id, err := c.sendPostViaLarkCLI(ctx, chatID, markdown); err == nil && id != "" {
+			return id, nil
+		}
+	}
+	if c.IsAppMode() {
+		postContent := map[string]any{
+			"zh_cn": map[string]any{
+				"title": title,
+				"content": [][]map[string]any{
+					{
+						{"tag": "text", "text": strings.ReplaceAll(markdown, "**", "")},
+					},
+				},
+			},
+		}
+		raw, _ := json.Marshal(postContent)
+		req := larkim.NewCreateMessageReqBuilder().
+			ReceiveIdType("chat_id").
+			Body(larkim.NewCreateMessageReqBodyBuilder().
+				ReceiveId(chatID).
+				MsgType("post").
+				Content(string(raw)).
+				Build()).
+			Build()
+		resp, err := c.sdkClient.Im.Message.Create(ctx, req)
+		if err != nil {
+			return "", fmt.Errorf("feishu app post send failed: %w", err)
+		}
+		if !resp.Success() {
+			return "", fmt.Errorf("feishu app post error code=%d msg=%s", resp.Code, resp.Msg)
+		}
+		if resp.Data != nil && resp.Data.MessageId != nil {
+			return *resp.Data.MessageId, nil
+		}
+		return "", nil
+	}
+	return "", c.sendViaWebhook(ctx, "📌 "+title, "indigo", markdown)
+}
+
+func (c *FeishuClient) sendPostViaLarkCLI(ctx context.Context, chatID, markdown string) (string, error) {
+	bin := resolveLarkCLIBin()
+	if bin == "" {
+		return "", fmt.Errorf("未找到 lark-cli")
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(runCtx, bin,
+		"im", "+messages-send",
+		"--chat-id", chatID,
+		"--as", "bot",
+		"--markdown", markdown,
+	)
+	home, _ := os.UserHomeDir()
+	binDir := filepath.Dir(bin)
+	cmd.Env = append(os.Environ(),
+		"PATH="+binDir+":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:"+filepath.Join(home, ".local", "bin")+":"+os.Getenv("PATH"),
+	)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("lark-cli post send failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
+	}
+	return extractLarkCLIMessageID(stdout.Bytes()), nil
 }
 
 // SendIssueStageCard pushes a stage-transition update to the Feishu group.
