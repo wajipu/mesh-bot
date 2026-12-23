@@ -41,11 +41,15 @@ type appUI struct {
 	yxLoading     bool
 	yxErr         string
 	yxRepos       []yunxiao.Repository
-	yxBranchRepo  int64
-	yxBranchLoad  bool
-	yxBranches    []yunxiao.Branch
-	toastText     string
-	toastExp      time.Time
+	yxBranchRepo    int64
+	yxBranchLoad    bool
+	yxBranches      []yunxiao.Branch
+	yxCollapsedGrp  map[string]bool
+	yxSelBranch     string
+	yxCommitsLoad   bool
+	yxCommits       []yunxiao.CommitInfo
+	toastText       string
+	toastExp        time.Time
 }
 
 // Run launches the pure-Go MyGo macOS status bar Popover application backed by the given Agent.
@@ -733,25 +737,7 @@ func (u *appUI) renderOverviewTab(c *ui.Context, th *ui.Theme, st protocol.HubSt
 						}
 					})
 					if rc.YunxiaoRepoID > 0 && u.yxBranchRepo == rc.YunxiaoRepoID {
-						u.mu.RLock()
-						bLoad := u.yxBranchLoad
-						branches := append([]yunxiao.Branch(nil), u.yxBranches...)
-						u.mu.RUnlock()
-						ui.Column(c).FillWidth().Padding(6, 8).Radius(6).Background(subtleBg).Gap(4).Children(func() {
-							if bLoad {
-								ui.Text(c, "正在通过 aliyun CLI 拉取云效分支...").FontSize(10.5).TextColor(th.Accent)
-							} else if len(branches) == 0 {
-								ui.Text(c, "暂无远端分支记录").FontSize(10.5).TextColor(th.TextMuted)
-							} else {
-								for _, br := range branches {
-									ui.Column(c).FillWidth().Gap(1).Children(func() {
-										ui.Text(c, fmt.Sprintf("%s  (%s · %s)", br.Name, br.Commit.ShortID, br.Commit.AuthorName)).
-											FontSize(11).Bold().TextColor(th.Text)
-										ui.Text(c, truncatePath(br.Commit.Title, 44)).FontSize(10.5).TextColor(th.TextMuted)
-									})
-								}
-							}
-						})
+						u.renderYunxiaoBranchTree(c, th, rc.YunxiaoRepoID, subtleBg, cardBorder)
 					}
 				})
 			}
@@ -787,6 +773,11 @@ func (u *appUI) loadYunxiaoRepos(search string) {
 func (u *appUI) loadYunxiaoBranches(repoID int64) {
 	u.mu.Lock()
 	u.yxBranchLoad = true
+	u.yxSelBranch = ""
+	u.yxCommits = nil
+	if u.yxCollapsedGrp == nil {
+		u.yxCollapsedGrp = make(map[string]bool)
+	}
 	fly := u.flyout
 	u.mu.Unlock()
 	if fly != nil {
@@ -807,6 +798,228 @@ func (u *appUI) loadYunxiaoBranches(repoID int64) {
 	if err != nil {
 		u.showToast("拉取云效分支失败")
 	}
+}
+
+func (u *appUI) loadYunxiaoCommits(repoID int64, branch string) {
+	u.mu.Lock()
+	u.yxSelBranch = branch
+	u.yxCommitsLoad = true
+	u.yxCommits = nil
+	fly := u.flyout
+	u.mu.Unlock()
+	if fly != nil {
+		fly.Invalidate()
+	}
+
+	commits, err := u.ag.ListYunxiaoCommits(u.ctx, repoID, branch, 7)
+	u.mu.Lock()
+	// Guard against stale response if user switched branches quickly
+	if u.yxSelBranch == branch {
+		u.yxCommitsLoad = false
+		if err == nil {
+			u.yxCommits = commits
+		}
+	}
+	f := u.flyout
+	u.mu.Unlock()
+	if f != nil {
+		f.Invalidate()
+	}
+	if err != nil {
+		u.showToast("拉取提交记录失败")
+	}
+}
+
+type branchGroup struct {
+	prefix   string // "" for root branches (master/main/release)
+	branches []yunxiao.Branch
+}
+
+func groupBranchesTree(branches []yunxiao.Branch) []branchGroup {
+	order := []string{}
+	byPrefix := map[string][]yunxiao.Branch{}
+	for _, b := range branches {
+		prefix := ""
+		if idx := strings.Index(b.Name, "/"); idx > 0 {
+			prefix = b.Name[:idx]
+		}
+		if _, exists := byPrefix[prefix]; !exists {
+			order = append(order, prefix)
+		}
+		byPrefix[prefix] = append(byPrefix[prefix], b)
+	}
+	// Always place root branches ("") first
+	var res []branchGroup
+	if roots, ok := byPrefix[""]; ok {
+		res = append(res, branchGroup{prefix: "", branches: roots})
+	}
+	for _, p := range order {
+		if p == "" {
+			continue
+		}
+		res = append(res, branchGroup{prefix: p, branches: byPrefix[p]})
+	}
+	return res
+}
+
+func (u *appUI) renderYunxiaoBranchTree(c *ui.Context, th *ui.Theme, repoID int64, subtleBg, cardBorder ui.Color) {
+	u.mu.RLock()
+	bLoad := u.yxBranchLoad
+	branches := append([]yunxiao.Branch(nil), u.yxBranches...)
+	selBranch := u.yxSelBranch
+	cLoad := u.yxCommitsLoad
+	commits := append([]yunxiao.CommitInfo(nil), u.yxCommits...)
+	collapsed := map[string]bool{}
+	for k, v := range u.yxCollapsedGrp {
+		collapsed[k] = v
+	}
+	u.mu.RUnlock()
+
+	ui.Column(c).FillWidth().Padding(8, 10).Radius(8).Background(subtleBg).Border(1, cardBorder).Gap(5).Children(func() {
+		if bLoad {
+			ui.Text(c, "正在通过 aliyun CLI 拉取云效分支树...").FontSize(11).TextColor(th.Accent)
+			return
+		}
+		if len(branches) == 0 {
+			ui.Text(c, "暂无远端分支记录").FontSize(11).TextColor(th.TextMuted)
+			return
+		}
+
+		groups := groupBranchesTree(branches)
+		for _, grp := range groups {
+			g := grp
+			if g.prefix == "" {
+				// Root branches rendered directly at top level
+				for _, br := range g.branches {
+					u.renderBranchNode(c, th, repoID, br, br.Name, false, selBranch, cLoad, commits, cardBorder)
+				}
+				continue
+			}
+
+			isCollapsed := collapsed[g.prefix]
+			arrow := "▾"
+			if isCollapsed {
+				arrow = "▸"
+			}
+			if ui.Row(c).FillWidth().Padding(3, 4).Radius(5).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+				ui.Text(c, fmt.Sprintf("%s  %s/", arrow, g.prefix)).FontSize(11.5).Bold().TextColor(th.Accent)
+				ui.Text(c, fmt.Sprintf("%d", len(g.branches))).FontSize(10.5).TextColor(th.TextMuted)
+			}).Clicked() {
+				u.mu.Lock()
+				if u.yxCollapsedGrp == nil {
+					u.yxCollapsedGrp = make(map[string]bool)
+				}
+				u.yxCollapsedGrp[g.prefix] = !isCollapsed
+				u.mu.Unlock()
+			}
+
+			if !isCollapsed {
+				ui.Column(c).FillWidth().Padding(0, 0, 2, 12).Gap(3).Children(func() {
+					for i, br := range g.branches {
+						shortName := strings.TrimPrefix(br.Name, g.prefix+"/")
+						isLast := i == len(g.branches)-1
+						u.renderBranchNode(c, th, repoID, br, shortName, !isLast, selBranch, cLoad, commits, cardBorder)
+					}
+				})
+			}
+		}
+	})
+}
+
+func (u *appUI) renderBranchNode(c *ui.Context, th *ui.Theme, repoID int64, br yunxiao.Branch, label string, hasNext bool, selBranch string, cLoad bool, commits []yunxiao.CommitInfo, cardBorder ui.Color) {
+	isSelected := selBranch == br.Name
+	branchIcon := "▸"
+	if isSelected {
+		branchIcon = "▾"
+	}
+	treePrefix := ""
+	if label != br.Name {
+		if hasNext {
+			treePrefix = "├─ "
+		} else {
+			treePrefix = "└─ "
+		}
+	}
+
+	rowBg := ui.Transparent
+	if isSelected {
+		rowBg = th.Accent
+		rowBg.A = 28
+	}
+
+	if ui.Column(c).FillWidth().Padding(4, 6).Radius(6).Background(rowBg).Gap(1).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
+			ui.Text(c, fmt.Sprintf("%s%s %s", treePrefix, branchIcon, label)).FontSize(11.5).Bold().TextColor(th.Text)
+			ui.Text(c, fmt.Sprintf("%s · %s", br.Commit.ShortID, br.Commit.AuthorName)).FontSize(10).TextColor(th.TextMuted)
+		})
+		if !isSelected && br.Commit.Title != "" {
+			ui.Text(c, "    "+truncateHead(br.Commit.Title, 42)).FontSize(10).TextColor(th.TextMuted)
+		}
+	}).Clicked() {
+		if isSelected {
+			u.mu.Lock()
+			u.yxSelBranch = ""
+			u.yxCommits = nil
+			u.mu.Unlock()
+		} else {
+			go u.loadYunxiaoCommits(repoID, br.Name)
+		}
+	}
+
+	// Expanded: show latest 7 commits of this branch
+	if isSelected {
+		commitBg := ui.RGBA(0, 0, 0, 0.16)
+		if !th.Dark {
+			commitBg = ui.RGBA(0, 0, 0, 0.04)
+		}
+		ui.Column(c).FillWidth().Padding(6, 8).Radius(6).Background(commitBg).Border(1, cardBorder).Gap(4).Children(func() {
+			ui.Text(c, fmt.Sprintf("最近 7 条提交 · %s", br.Name)).FontSize(10.5).Bold().TextColor(th.Accent)
+			if cLoad {
+				ui.Text(c, "正在拉取最近 7 条提交记录...").FontSize(10.5).TextColor(th.TextMuted)
+				return
+			}
+			if len(commits) == 0 {
+				ui.Text(c, "暂无提交记录").FontSize(10.5).TextColor(th.TextMuted)
+				return
+			}
+			for _, cm := range commits {
+				commit := cm
+				shortTime := formatShortDate(commit.CommittedDate)
+				if ui.Column(c).FillWidth().Padding(2, 4).Radius(4).Gap(1).Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+						ui.Text(c, fmt.Sprintf("• %s  %s", commit.ShortID, commit.AuthorName)).FontSize(10.5).Bold().TextColor(th.Text)
+						ui.Text(c, shortTime).FontSize(9.5).TextColor(th.TextMuted)
+					})
+					ui.Text(c, "  "+truncateHead(commit.Title, 44)).FontSize(10.5).TextColor(th.TextMuted)
+				}).Clicked() {
+					mygo.Clipboard.WriteText(commit.ShortID)
+					u.showToast("已复制 Commit " + commit.ShortID)
+				}
+			}
+		})
+	}
+}
+
+func truncateHead(s string, maxRunes int) string {
+	s = strings.TrimSpace(strings.ReplaceAll(s, "\n", " "))
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes]) + "…"
+}
+
+func formatShortDate(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t.Local().Format("01-02 15:04")
+	}
+	if len(raw) >= 16 {
+		return raw[5:16]
+	}
+	return raw
 }
 
 func (u *appUI) renderYunxiaoPicker(c *ui.Context, th *ui.Theme, cfg config.Config, cardBg, cardBorder, subtleBg ui.Color) {

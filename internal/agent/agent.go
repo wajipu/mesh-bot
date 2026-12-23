@@ -312,7 +312,15 @@ func (a *Agent) ListYunxiaoBranches(ctx context.Context, yxRepoID int64) ([]yunx
 	if a.yx == nil {
 		return nil, fmt.Errorf("云效客户端未初始化")
 	}
-	return a.yx.ListBranches(ctx, yxRepoID, 8)
+	return a.yx.ListBranches(ctx, yxRepoID, 25)
+}
+
+// ListYunxiaoCommits fetches the latest N commits on a specific Yunxiao branch.
+func (a *Agent) ListYunxiaoCommits(ctx context.Context, yxRepoID int64, branch string, count int) ([]yunxiao.CommitInfo, error) {
+	if a.yx == nil {
+		return nil, fmt.Errorf("云效客户端未初始化")
+	}
+	return a.yx.ListCommits(ctx, yxRepoID, branch, count)
 }
 
 // AddYunxiaoRepo adds a matched local clone of a Yunxiao repository to watched repos,
