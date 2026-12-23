@@ -28,8 +28,9 @@ type appUI struct {
 
 	mu            sync.RWMutex
 	state         protocol.HubState
-	activeTab     int // 0: 总览, 1: 冲突, 2: 自检, 3: 日志, 4: 设置
-	pokeCount     int
+	activeTab       int // 0: 总览, 1: 冲突, 2: 自检, 3: 日志, 4: 设置
+	selPeerID       string
+	pokeCount       int
 	modelDraft    string
 	modelInit     bool
 	checkingUpd   bool
@@ -591,63 +592,54 @@ func (u *appUI) renderOverviewTab(c *ui.Context, th *ui.Theme, st protocol.HubSt
 		})
 	}
 
-	// Section 1: Online Peers (compact 3-column mini-card grid)
+	// Section 1: Compact Online Member Avatar Strip (like reference image 1)
 	ui.Column(c).FillWidth().Gap(6).Children(func() {
-		u.sectionHeader(c, th, fmt.Sprintf("内网队友 (%d)", len(st.Peers)), "", nil)
-		if len(st.Peers) == 0 {
-			u.emptyCard(c, th, subtleBg, cardBorder, "暂无在线队友", "点击底部「复制地址」发给内网同事接入")
-		} else {
-			const cols = 3
-			ui.Column(c).FillWidth().Gap(8).Children(func() {
-				for i := 0; i < len(st.Peers); i += cols {
-					end := i + cols
-					if end > len(st.Peers) {
-						end = len(st.Peers)
-					}
-					rowPeers := st.Peers[i:end]
-					ui.Row(c).FillWidth().Gap(8).Children(func() {
-						for _, p := range rowPeers {
-							peer := p
-							isMe := peer.PeerID == cfg.PeerID
-							name := peer.DisplayName
-							if isMe {
-								name += " · 我"
-							}
-							dotColor := th.TextMuted
-							statusTxt := "离线"
-							if peer.Online {
-								dotColor = th.Success
-								statusTxt = "在线"
-							}
-							repoLine := "未选项目"
-							branchLine := emptyOr(peer.AIProvider, "idle")
-							if len(peer.Repos) > 0 {
-								r0 := peer.Repos[0]
-								repoLine = r0.RepoName
-								branchLine = r0.Branch
-								if r0.IsDirty {
-									branchLine += " · WIP"
-								}
-							}
-							ui.Column(c).Grow(1).Padding(8, 10).Radius(9).Background(cardBg).Border(1, cardBorder).Gap(4).Children(func() {
-								ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(4).Children(func() {
-									ui.Row(c).Gap(6).AlignItems(ui.Center).Grow(1).Children(func() {
-										ui.Box(c).Size(7, 7).Radius(4).Background(dotColor)
-										ui.Text(c, truncateHead(name, 12)).FontSize(12).Bold().TextColor(th.Text)
-									})
-									u.pill(c, statusTxt, dotColor, th.Dark)
-								})
-								ui.Text(c, truncateHead(repoLine, 20)).FontSize(11).TextColor(th.Text)
-								ui.Text(c, truncateHead(branchLine, 24)).FontSize(10).TextColor(th.TextMuted)
-							})
-						}
-						// Fill empty grid slots so cards stay uniform width
-						for pad := len(rowPeers); pad < cols; pad++ {
-							ui.Box(c).Grow(1)
-						}
-					})
+		ui.Row(c).FillWidth().Padding(8, 12).Radius(9).Background(cardBg).Border(1, cardBorder).
+			AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+			onlineCnt := 0
+			for _, p := range st.Peers {
+				if p.Online {
+					onlineCnt++
+				}
+			}
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "在线成员:").FontSize(11.5).Bold().TextColor(th.TextMuted)
+				if len(st.Peers) == 0 {
+					ui.Text(c, "暂无其他队友").FontSize(11).TextColor(th.TextMuted)
+				} else {
+					u.renderAvatarStrip(c, th, st.Peers, cfg.PeerID, 6, true)
 				}
 			})
+			ui.Text(c, fmt.Sprintf("%d/%d 在线", onlineCnt, len(st.Peers))).FontSize(10.5).TextColor(th.TextMuted)
+		})
+
+		// Clicking any avatar reveals that teammate's detail strip inline
+		if u.selPeerID != "" {
+			for _, p := range st.Peers {
+				if p.PeerID == u.selPeerID {
+					statusTxt := "离线"
+					dotColor := th.TextMuted
+					if p.Online {
+						statusTxt = "在线"
+						dotColor = th.Success
+					}
+					repoDesc := "暂未监听项目"
+					if len(p.Repos) > 0 {
+						r0 := p.Repos[0]
+						repoDesc = fmt.Sprintf("%s @ %s", r0.RepoName, r0.Branch)
+						if r0.IsDirty {
+							repoDesc += " · WIP"
+						}
+					}
+					ui.Row(c).FillWidth().Padding(6, 10).Radius(8).Background(subtleBg).Border(1, cardBorder).
+						AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+						ui.Text(c, fmt.Sprintf("%s  ·  %s  ·  AI: %s", p.DisplayName, repoDesc, emptyOr(p.AIProvider, "未知"))).
+							FontSize(11).TextColor(th.Text)
+						u.pill(c, statusTxt, dotColor, th.Dark)
+					})
+					break
+				}
+			}
 		}
 	})
 
@@ -720,15 +712,22 @@ func (u *appUI) renderOverviewTab(c *ui.Context, th *ui.Theme, st protocol.HubSt
 				}
 			})
 		} else {
-			ui.Column(c).FillWidth().Gap(6).Children(func() {
+			ui.Column(c).FillWidth().Gap(8).Children(func() {
 				for _, r := range cfg.Repos {
 					rc := r
 					on := rc.IsEnabled()
-					ui.Column(c).FillWidth().Padding(8, 11).Radius(9).Background(cardBg).Border(1, cardBorder).Gap(6).Children(func() {
+					latestRev := latestReviewForRepo(st.Reviews, rc.RepoID, rc.Name)
+					repoPeers := peersOnRepo(st.Peers, rc.RepoID, rc.Name)
+
+					ui.Column(c).FillWidth().Padding(10, 12).Radius(10).Background(cardBg).Border(1, cardBorder).Gap(6).Children(func() {
+						// Row 1: Project Title + Latest Task Verdict Badge + Controls
 						ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
-							ui.Column(c).Gap(1).Grow(1).Children(func() {
-								ui.Text(c, emptyOr(rc.Name, rc.Path)).FontSize(12.5).Bold().TextColor(th.Text)
-								ui.Text(c, truncatePath(rc.Path, 44)).FontSize(10).TextColor(th.TextMuted)
+							ui.Row(c).Gap(7).AlignItems(ui.Center).Grow(1).Children(func() {
+								ui.Text(c, "项目: "+emptyOr(rc.Name, rc.Path)).FontSize(13).Bold().TextColor(th.Text)
+								if latestRev != nil {
+									lbl, col := reviewStyle(th, latestRev.Status)
+									u.pill(c, lbl, col, th.Dark)
+								}
 							})
 							ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
 								if ui.Button(c, "扫描").Clicked() {
@@ -759,6 +758,33 @@ func (u *appUI) renderOverviewTab(c *ui.Context, th *ui.Theme, st protocol.HubSt
 								}
 							})
 						})
+
+						// Row 2: Project Members Avatar Strip (like reference image 2)
+						if len(repoPeers) > 0 {
+							ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+								ui.Text(c, "协作成员:").FontSize(11).TextColor(th.TextMuted)
+								u.renderAvatarStrip(c, th, repoPeers, cfg.PeerID, 5, false)
+								if len(repoPeers[0].Repos) > 0 {
+									ui.Text(c, "· "+repoPeers[0].Repos[0].Branch).FontSize(10.5).TextColor(th.TextMuted)
+								}
+							})
+						}
+
+						// Row 3: Latest Task / Review Summary right inside the card
+						if latestRev != nil {
+							summary := latestRev.Summary
+							if latestRev.Status == protocol.ReviewRunning && latestRev.Stage != "" {
+								summary = latestRev.Stage
+							}
+							meta := ""
+							if latestRev.DurationMs > 0 {
+								meta = fmt.Sprintf(" (%.1fs)", float64(latestRev.DurationMs)/1000)
+							}
+							ui.Text(c, truncateHead(summary, 74)+meta).FontSize(11.5).TextColor(th.TextMuted)
+						} else {
+							ui.Text(c, truncatePath(rc.Path, 64)).FontSize(10.5).TextColor(th.TextMuted)
+						}
+
 						if rc.YunxiaoRepoID > 0 && u.yxBranchRepo == rc.YunxiaoRepoID {
 							u.renderYunxiaoBranchTree(c, th, rc.YunxiaoRepoID, subtleBg, cardBorder)
 						}
@@ -1493,6 +1519,92 @@ func (u *appUI) switchRow(c *ui.Context, th *ui.Theme, title, desc string, val b
 			toggle()
 		}
 	})
+}
+
+var avatarPalette = []ui.Color{
+	ui.Hex("#3B82F6"),
+	ui.Hex("#10B981"),
+	ui.Hex("#F59E0B"),
+	ui.Hex("#8B5CF6"),
+	ui.Hex("#EC4899"),
+	ui.Hex("#06B6D4"),
+}
+
+func peerAvatarColor(name string) ui.Color {
+	sum := 0
+	for _, r := range name {
+		sum += int(r)
+	}
+	return avatarPalette[sum%len(avatarPalette)]
+}
+
+func peerInitial(name string) string {
+	r := []rune(strings.TrimSpace(name))
+	if len(r) == 0 {
+		return "?"
+	}
+	return strings.ToUpper(string(r[0]))
+}
+
+func (u *appUI) renderAvatarStrip(c *ui.Context, th *ui.Theme, peers []protocol.PeerInfo, selfID string, maxShow int, clickable bool) {
+	show := peers
+	extra := 0
+	if len(peers) > maxShow {
+		show = peers[:maxShow]
+		extra = len(peers) - maxShow
+	}
+	ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+		for _, p := range show {
+			peer := p
+			bg := peerAvatarColor(peer.DisplayName)
+			ring := ui.RGBA(142, 142, 147, 0.55)
+			if peer.Online {
+				ring = th.Success
+			} else {
+				bg.A = 140
+			}
+			if clickable && u.selPeerID == peer.PeerID {
+				ring = th.Accent
+			}
+			box := ui.Box(c).Size(24, 24).Radius(12).Background(bg).Border(1.5, ring).Center().Children(func() {
+				ui.Text(c, peerInitial(peer.DisplayName)).FontSize(11).Bold().TextColor(ui.Hex("#FFFFFF"))
+			})
+			if clickable && box.Clicked() {
+				if u.selPeerID == peer.PeerID {
+					u.selPeerID = ""
+				} else {
+					u.selPeerID = peer.PeerID
+				}
+			}
+		}
+		if extra > 0 {
+			ui.Box(c).Size(24, 24).Radius(12).Background(ui.RGBA(142, 142, 147, 0.38)).Center().Children(func() {
+				ui.Text(c, fmt.Sprintf("+%d", extra)).FontSize(10).Bold().TextColor(th.Text)
+			})
+		}
+	})
+}
+
+func latestReviewForRepo(reviews []protocol.ReviewReport, repoID, repoName string) *protocol.ReviewReport {
+	for i := range reviews {
+		if (repoID != "" && reviews[i].RepoID == repoID) || (repoName != "" && reviews[i].RepoName == repoName) {
+			return &reviews[i]
+		}
+	}
+	return nil
+}
+
+func peersOnRepo(peers []protocol.PeerInfo, repoID, repoName string) []protocol.PeerInfo {
+	var out []protocol.PeerInfo
+	for _, p := range peers {
+		for _, r := range p.Repos {
+			if (repoID != "" && r.RepoID == repoID) || (repoName != "" && r.RepoName == repoName) {
+				out = append(out, p)
+				break
+			}
+		}
+	}
+	return out
 }
 
 func (u *appUI) renderLiveLinesBox(c *ui.Context, th *ui.Theme, lines []string) {
