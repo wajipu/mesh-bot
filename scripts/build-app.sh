@@ -57,5 +57,10 @@ if command -v codesign >/dev/null 2>&1; then
   codesign --force --deep --sign - "${OUT_DIR}" >/dev/null 2>&1 || true
 fi
 
+LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+if [ -x "${LSREG}" ]; then
+  "${LSREG}" -f "${OUT_DIR}" >/dev/null 2>&1 || true
+fi
+
 echo "Built: ${OUT_DIR}"
 echo "Run with: open \"${OUT_DIR}\""
