@@ -1,16 +1,19 @@
 package ai
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"mesh-bot/internal/config"
@@ -142,8 +145,11 @@ type SemanticConflictResult struct {
 	FixPrompt   string             `json:"fix_prompt"`
 }
 
+// LineCallback receives real-time output lines streamed from the local AI CLI while running.
+type LineCallback func(line string)
+
 // SelfReview reviews the local developer's commit or WIP diff (inspired by koklam-pr-bot's review standard).
-func (r *Runner) SelfReview(ctx context.Context, repoPath string, snap protocol.ChangeSnapshot) (*SelfReviewResult, string, error) {
+func (r *Runner) SelfReview(ctx context.Context, repoPath string, snap protocol.ChangeSnapshot, onLine LineCallback) (*SelfReviewResult, string, error) {
 	prov := r.ResolvedProvider()
 	if prov == "disabled" {
 		return &SelfReviewResult{
@@ -191,7 +197,7 @@ func (r *Runner) SelfReview(ctx context.Context, repoPath string, snap protocol.
 }`, wipTag, snap.RepoName, snap.Branch, snap.CommitMessage, len(snap.ChangedFiles),
 		strings.Join(snap.ChangedFiles, "\n"), truncateDiff(snap.Diff, r.opts.MaxDiffChars))
 
-	out, usedProv, err := r.execWithFallback(ctx, prov, repoPath, prompt)
+	out, usedProv, err := r.execWithFallback(ctx, prov, repoPath, prompt, onLine)
 	if err != nil {
 		return nil, usedProv, err
 	}
@@ -208,7 +214,7 @@ func (r *Runner) SelfReview(ctx context.Context, repoPath string, snap protocol.
 
 // CheckSemanticConflict analyzes whether incoming peer A's diff semantically conflicts with
 // local peer B's uncommitted/branch changes.
-func (r *Runner) CheckSemanticConflict(ctx context.Context, repoPath string, incoming protocol.ChangeSnapshot, localBranch, localDiff string, localFiles []string, textConflicts []protocol.TextConflict) (*SemanticConflictResult, string, error) {
+func (r *Runner) CheckSemanticConflict(ctx context.Context, repoPath string, incoming protocol.ChangeSnapshot, localBranch, localDiff string, localFiles []string, textConflicts []protocol.TextConflict, onLine LineCallback) (*SemanticConflictResult, string, error) {
 	prov := r.ResolvedProvider()
 	if prov == "disabled" {
 		return &SemanticConflictResult{HasConflict: false, Summary: "AI 语义检查已关闭"}, prov, nil
@@ -262,7 +268,7 @@ func (r *Runner) CheckSemanticConflict(ctx context.Context, repoPath string, inc
 		truncateDiff(localDiff, halfMax),
 		len(textConflicts))
 
-	out, usedProv, err := r.execWithFallback(ctx, prov, repoPath, prompt)
+	out, usedProv, err := r.execWithFallback(ctx, prov, repoPath, prompt, onLine)
 	if err != nil {
 		return nil, usedProv, err
 	}
@@ -276,21 +282,24 @@ func (r *Runner) CheckSemanticConflict(ctx context.Context, repoPath string, inc
 	return &res, usedProv, nil
 }
 
-func (r *Runner) execWithFallback(ctx context.Context, primary, workDir, prompt string) (string, string, error) {
-	out, err := r.execCLI(ctx, primary, workDir, prompt)
+func (r *Runner) execWithFallback(ctx context.Context, primary, workDir, prompt string, onLine LineCallback) (string, string, error) {
+	out, err := r.execCLI(ctx, primary, workDir, prompt, onLine)
 	if err == nil {
 		return out, primary, nil
 	}
 	fb := strings.TrimSpace(r.opts.Fallback)
 	if fb != "" && fb != primary && fb != "disabled" {
-		if fbOut, fbErr := r.execCLI(ctx, fb, workDir, prompt); fbErr == nil {
+		if onLine != nil {
+			onLine(fmt.Sprintf("[fallback] %s 失败，自动切换至 %s...", primary, fb))
+		}
+		if fbOut, fbErr := r.execCLI(ctx, fb, workDir, prompt, onLine); fbErr == nil {
 			return fbOut, fb, nil
 		}
 	}
 	return "", primary, err
 }
 
-func (r *Runner) execCLI(ctx context.Context, provider, workDir, prompt string) (string, error) {
+func (r *Runner) execCLI(ctx context.Context, provider, workDir, prompt string, onLine LineCallback) (string, error) {
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(r.opts.TimeoutSec)*time.Second)
 	defer cancel()
 
@@ -405,14 +414,49 @@ func (r *Runner) execCLI(ctx context.Context, provider, workDir, prompt string) 
 	}
 	cmd.Env = enrichedEnv()
 
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", err
+	}
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		return "", err
+	}
+	if err := cmd.Start(); err != nil {
+		return "", fmt.Errorf("%s 启动失败: %w", provider, err)
+	}
+
+	var (
+		stdoutBuf bytes.Buffer
+		stderrBuf bytes.Buffer
+		wg        sync.WaitGroup
+	)
+	readStream := func(rc io.Reader, buf *bytes.Buffer) {
+		defer wg.Done()
+		sc := bufio.NewScanner(rc)
+		sc.Buffer(make([]byte, 32*1024), 2*1024*1024)
+		for sc.Scan() {
+			line := sc.Text()
+			buf.WriteString(line)
+			buf.WriteByte('\n')
+			if onLine != nil {
+				trimmed := strings.TrimSpace(line)
+				if trimmed != "" {
+					onLine(trimmed)
+				}
+			}
+		}
+	}
+	wg.Add(2)
+	go readStream(stdoutPipe, &stdoutBuf)
+	go readStream(stderrPipe, &stderrBuf)
+	wg.Wait()
+
+	if err := cmd.Wait(); err != nil {
 		if runCtx.Err() == context.DeadlineExceeded {
 			return "", fmt.Errorf("%s 执行超时（>%ds）", provider, r.opts.TimeoutSec)
 		}
-		return "", fmt.Errorf("%s 执行失败: %w (%s)", provider, err, truncateDiff(strings.TrimSpace(stderr.String()), 300))
+		return "", fmt.Errorf("%s 执行失败: %w (%s)", provider, err, truncateDiff(strings.TrimSpace(stderrBuf.String()), 300))
 	}
 
 	if outFilePath != "" {
@@ -420,7 +464,7 @@ func (r *Runner) execCLI(ctx context.Context, provider, workDir, prompt string) 
 			return string(data), nil
 		}
 	}
-	return stdout.String(), nil
+	return stdoutBuf.String(), nil
 }
 
 func mapVerdictToStatus(verdict string, fallback protocol.ReviewStatus, findingCount int) protocol.ReviewStatus {

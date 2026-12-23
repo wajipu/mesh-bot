@@ -711,7 +711,29 @@ func (a *Agent) runSelfReview(ctx context.Context, repoPath string, snap protoco
 	runner := a.runner
 	a.mu.RUnlock()
 
-	res, usedProv, err := runner.SelfReview(revCtx, repoPath, snap)
+	var (
+		lineMu   sync.Mutex
+		live     []string
+		lastPush time.Time
+	)
+	onLine := func(line string) {
+		lineMu.Lock()
+		live = appendLiveLine(live, line, 6)
+		shouldPush := time.Since(lastPush) >= 800*time.Millisecond
+		var snapshot []string
+		if shouldPush {
+			lastPush = time.Now()
+			snapshot = append([]string(nil), live...)
+		}
+		lineMu.Unlock()
+		if shouldPush {
+			upd := running
+			upd.LiveLines = snapshot
+			_ = a.postJSON(revCtx, a.hubURL()+"/api/v1/reviews", upd)
+		}
+	}
+
+	res, usedProv, err := runner.SelfReview(revCtx, repoPath, snap, onLine)
 	if revCtx.Err() != nil && ctx.Err() == nil {
 		// Superseded by a newer commit/scan; mark clean/canceled so it leaves Running state
 		superseded := running
@@ -846,8 +868,29 @@ func (a *Agent) handleIncomingSnapshot(ctx context.Context, incoming protocol.Ch
 	if autoSemantic && strings.TrimSpace(localState.Diff) != "" && strings.TrimSpace(incoming.Diff) != "" {
 		running.Stage = fmt.Sprintf("调用 %s 进行 L2 语义冲突分析...", prov)
 		_ = a.postJSON(ctx, a.hubURL()+"/api/v1/conflicts", running)
+		var (
+			cLineMu   sync.Mutex
+			cLive     []string
+			cLastPush time.Time
+		)
+		onConflictLine := func(line string) {
+			cLineMu.Lock()
+			cLive = appendLiveLine(cLive, line, 6)
+			shouldPush := time.Since(cLastPush) >= 800*time.Millisecond
+			var snapshot []string
+			if shouldPush {
+				cLastPush = time.Now()
+				snapshot = append([]string(nil), cLive...)
+			}
+			cLineMu.Unlock()
+			if shouldPush {
+				upd := running
+				upd.LiveLines = snapshot
+				_ = a.postJSON(ctx, a.hubURL()+"/api/v1/conflicts", upd)
+			}
+		}
 		semRes, usedProv, semErr = runner.CheckSemanticConflict(
-			ctx, localPath, incoming, localState.Branch, localState.Diff, localState.ChangedFiles, textConflicts,
+			ctx, localPath, incoming, localState.Branch, localState.Diff, localState.ChangedFiles, textConflicts, onConflictLine,
 		)
 	}
 
@@ -1377,6 +1420,18 @@ func allFilesIgnored(files, globs []string) bool {
 		}
 	}
 	return true
+}
+
+func appendLiveLine(lines []string, line string, maxLines int) []string {
+	r := []rune(strings.TrimSpace(line))
+	if len(r) > 120 {
+		line = string(r[:120]) + "…"
+	}
+	lines = append(lines, line)
+	if len(lines) > maxLines {
+		lines = lines[len(lines)-maxLines:]
+	}
+	return lines
 }
 
 func newID(prefix string) string {

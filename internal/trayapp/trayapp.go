@@ -558,12 +558,13 @@ func (u *appUI) renderOverviewTab(c *ui.Context, th *ui.Theme, st protocol.HubSt
 					elapsed = 0
 				}
 				stage := emptyOr(r.Stage, "AI 审查中...")
-				ui.Column(c).FillWidth().Padding(10, 12).Radius(10).Background(runningBg).Border(1, runningBorder).Gap(3).Children(func() {
+				ui.Column(c).FillWidth().Padding(10, 12).Radius(10).Background(runningBg).Border(1, runningBorder).Gap(4).Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
 						ui.Text(c, fmt.Sprintf("%s 的 Bot · %s", r.DisplayName, r.RepoName)).FontSize(12.5).Bold().TextColor(th.Text)
 						u.pill(c, fmt.Sprintf("已运行 %ds", elapsed), th.Accent, th.Dark)
 					})
 					ui.Text(c, fmt.Sprintf("%s · %s (%s)", r.Branch, stage, r.Provider)).FontSize(11).TextColor(th.TextMuted)
+					u.renderLiveLinesBox(c, th, r.LiveLines)
 				})
 			}
 			for _, cp := range runningConflicts {
@@ -572,12 +573,13 @@ func (u *appUI) renderOverviewTab(c *ui.Context, th *ui.Theme, st protocol.HubSt
 					elapsed = 0
 				}
 				stage := emptyOr(cp.Stage, "跨人冲突检测中...")
-				ui.Column(c).FillWidth().Padding(10, 12).Radius(10).Background(runningBg).Border(1, runningBorder).Gap(3).Children(func() {
+				ui.Column(c).FillWidth().Padding(10, 12).Radius(10).Background(runningBg).Border(1, runningBorder).Gap(4).Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
 						ui.Text(c, fmt.Sprintf("%s 护盘 · %s ↔ %s", cp.TargetName, cp.SourceName, cp.TargetName)).FontSize(12.5).Bold().TextColor(th.Text)
 						u.pill(c, fmt.Sprintf("已运行 %ds", elapsed), th.Accent, th.Dark)
 					})
 					ui.Text(c, fmt.Sprintf("%s · %s", cp.RepoName, stage)).FontSize(11).TextColor(th.TextMuted)
+					u.renderLiveLinesBox(c, th, cp.LiveLines)
 				})
 			}
 		})
@@ -1141,6 +1143,9 @@ func (u *appUI) renderConflictsTab(c *ui.Context, th *ui.Theme, conflicts []prot
 				summary = rep.Stage
 			}
 			ui.Text(c, summary).FontSize(12).TextColor(th.Text)
+			if rep.Status == protocol.ConflictRunning {
+				u.renderLiveLinesBox(c, th, rep.LiveLines)
+			}
 
 			if len(rep.TextConflicts) > 0 {
 				ui.Column(c).FillWidth().Padding(6, 8).Radius(6).Background(subtleBg).Gap(3).Children(func() {
@@ -1196,6 +1201,9 @@ func (u *appUI) renderReviewsTab(c *ui.Context, th *ui.Theme, st protocol.HubSta
 					summary = rep.Stage
 				}
 				ui.Text(c, summary).FontSize(12).TextColor(th.Text)
+				if rep.Status == protocol.ReviewRunning {
+					u.renderLiveLinesBox(c, th, rep.LiveLines)
+				}
 				for _, f := range rep.Findings {
 					ui.Text(c, fmt.Sprintf("• [%s] %s：%s", f.Severity, f.Title, f.Detail)).FontSize(11).TextColor(th.TextMuted)
 				}
@@ -1461,6 +1469,21 @@ func (u *appUI) switchRow(c *ui.Context, th *ui.Theme, title, desc string, val b
 		})
 		if ui.Switch(c, &v).Clicked() {
 			toggle()
+		}
+	})
+}
+
+func (u *appUI) renderLiveLinesBox(c *ui.Context, th *ui.Theme, lines []string) {
+	if len(lines) == 0 {
+		return
+	}
+	termBg := ui.RGBA(0, 0, 0, 0.28)
+	if !th.Dark {
+		termBg = ui.RGBA(0, 0, 0, 0.06)
+	}
+	ui.Column(c).FillWidth().Padding(6, 8).Radius(6).Background(termBg).Gap(2).Children(func() {
+		for _, ln := range lines {
+			ui.Text(c, "> "+truncateHead(ln, 76)).FontSize(10).TextColor(th.TextMuted)
 		}
 	})
 }

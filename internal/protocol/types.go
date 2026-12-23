@@ -78,6 +78,7 @@ type ReviewReport struct {
 	IsWIP       bool         `json:"is_wip"`
 	Status      ReviewStatus `json:"status"`
 	Stage       string       `json:"stage,omitempty"`
+	LiveLines   []string     `json:"live_lines,omitempty"`
 	Summary     string       `json:"summary"`
 	Findings    []Finding    `json:"findings,omitempty"`
 	FixPrompt   string       `json:"fix_prompt,omitempty"`
@@ -121,6 +122,7 @@ type ConflictReport struct {
 	RepoName          string         `json:"repo_name"`
 	Status            ConflictStatus `json:"status"`
 	Stage             string         `json:"stage,omitempty"`
+	LiveLines         []string       `json:"live_lines,omitempty"`
 	Summary           string         `json:"summary"`
 	TextConflicts     []TextConflict `json:"text_conflicts,omitempty"`
 	SemanticConflicts []Finding      `json:"semantic_conflicts,omitempty"`
