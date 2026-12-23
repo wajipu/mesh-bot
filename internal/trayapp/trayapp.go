@@ -49,16 +49,17 @@ type appUI struct {
 	yxSelBranch     string
 	yxCommitsLoad   bool
 	yxCommits       []yunxiao.CommitInfo
-	yxIssuesSearch  string
-	yxIssuesLoad    bool
-	yxIssuesErr     string
-	yxIssues        []yunxiao.WorkItem
-	yxMyIssues      []yunxiao.WorkItem
-	yxBoardSyncing  bool
-	identity        agent.UserIdentity
-	boardScope      int // 0: 我的任务, 1: 全队任务, 2: 仅已关联
-	toastText       string
-	toastExp        time.Time
+	yxIssuesSearch   string
+	yxIssuesLoad     bool
+	yxIssuesErr      string
+	yxIssues         []yunxiao.WorkItem
+	yxStageIssues    []yunxiao.WorkItem
+	yxBoardSyncing   bool
+	identity         agent.UserIdentity
+	stageFilterDraft string
+	stageFilterInit  bool
+	toastText        string
+	toastExp         time.Time
 }
 
 // Run launches the pure-Go MyGo macOS status bar Popover application backed by the given Agent.
@@ -638,24 +639,17 @@ func (u *appUI) syncIdentityAndIssues() {
 	}
 
 	id := u.ag.ResolveIdentity(u.ctx)
-	var myItems, teamItems []yunxiao.WorkItem
+	stageFilter := u.ag.StageFilter()
+	var stageItems []yunxiao.WorkItem
 	if u.ag.YunxiaoAvailable() {
-		if items, err := u.ag.SearchMyYunxiaoWorkItems(u.ctx); err == nil {
-			myItems = items
-		}
-		if items, err := u.ag.SearchYunxiaoWorkItems(u.ctx, ""); err == nil {
-			teamItems = items
+		if items, err := u.ag.SearchStageYunxiaoWorkItems(u.ctx, stageFilter); err == nil {
+			stageItems = items
 		}
 	}
 
 	u.mu.Lock()
 	u.identity = id
-	if len(myItems) > 0 {
-		u.yxMyIssues = myItems
-	}
-	if len(teamItems) > 0 {
-		u.yxIssues = teamItems
-	}
+	u.yxStageIssues = stageItems
 	u.yxBoardSyncing = false
 	f := u.flyout
 	u.mu.Unlock()
@@ -728,24 +722,20 @@ func (u *appUI) renderKanbanTab(c *ui.Context, th *ui.Theme, st protocol.HubStat
 		tc.members = appendUniqueMember(tc.members, rc.LinkedIssueAssignee)
 	}
 
-	// 1b. Merge auto-fetched Yunxiao issues based on boardScope (0: 我的任务, 1: 全队任务, 2: 仅已关联)
+	// 1b. Merge ONLY Yunxiao issues matching the active stage code/prefix (never dump unrelated old tickets)
 	u.mu.RLock()
 	ident := u.identity
 	syncing := u.yxBoardSyncing
-	myItems := append([]yunxiao.WorkItem(nil), u.yxMyIssues...)
-	teamItems := append([]yunxiao.WorkItem(nil), u.yxIssues...)
-	scope := u.boardScope
+	stageItems := append([]yunxiao.WorkItem(nil), u.yxStageIssues...)
 	u.mu.RUnlock()
 
-	var autoIssues []yunxiao.WorkItem
-	switch scope {
-	case 0:
-		autoIssues = myItems
-	case 1:
-		autoIssues = teamItems
+	if !u.stageFilterInit {
+		u.stageFilterDraft = u.ag.StageFilter()
+		u.stageFilterInit = true
 	}
-	for i := range autoIssues {
-		it := autoIssues[i]
+
+	for i := range stageItems {
+		it := stageItems[i]
 		if it.SerialNumber == "" {
 			continue
 		}
@@ -953,35 +943,44 @@ func (u *appUI) renderKanbanTab(c *ui.Context, th *ui.Theme, st protocol.HubStat
 		}
 	}
 
-	// Compact Identity + Yunxiao Issue Scope Bar above the 3 Kanban columns
+	// Compact Stage-Filter + Identity Bar above the 3 Kanban columns
 	idParts := []string{}
 	if ident.YunxiaoName != "" {
-		idParts = append(idParts, "云效: "+ident.YunxiaoName)
+		idParts = append(idParts, ident.YunxiaoName)
 	}
-	if ident.GitName != "" {
-		idParts = append(idParts, "Git: "+ident.GitName)
+	if ident.GitName != "" && ident.GitName != ident.YunxiaoName {
+		idParts = append(idParts, "Git:"+ident.GitName)
 	}
-	idLabel := "当前身份: " + emptyOr(strings.Join(idParts, " · "), cfg.DisplayName)
+	idLabel := emptyOr(strings.Join(idParts, " · "), cfg.DisplayName)
+
+	applyStageFilter := func() {
+		u.ag.SetStageFilter(u.stageFilterDraft)
+		go u.syncIdentityAndIssues()
+		u.showToast("已按阶段编号「" + u.ag.StageFilter() + "」过滤看板任务")
+	}
 
 	ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
-		ui.Text(c, idLabel).FontSize(11).TextColor(th.TextMuted)
-		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-			ui.Segmented(c, &u.boardScope,
-				fmt.Sprintf("我的任务 (%d)", len(myItems)),
-				fmt.Sprintf("全队任务 (%d)", len(teamItems)),
-				"仅已关联",
-			)
+		ui.Row(c).Gap(6).AlignItems(ui.Center).Grow(1).Children(func() {
+			ui.Text(c, "阶段编号:").FontSize(11).Bold().TextColor(th.TextMuted)
+			inp := ui.TextInput(c, &u.stageFilterDraft).Placeholder("[MeshBot] / M7 / 迭代编号").Width(170)
+			if inp.Submitted() {
+				applyStageFilter()
+			}
+			if ui.Button(c, "过滤").Clicked() {
+				applyStageFilter()
+			}
 			if u.ag.YunxiaoAvailable() {
-				syncTxt := "同步云效"
+				syncTxt := "同步"
 				if syncing {
 					syncTxt = "同步中..."
 				}
 				if ui.Button(c, syncTxt).Clicked() && !syncing {
 					go u.syncIdentityAndIssues()
-					u.showToast("正在同步云效工单与本地 Git 身份...")
+					u.showToast("正在同步当前阶段云效任务...")
 				}
 			}
 		})
+		ui.Text(c, fmt.Sprintf("👤 %s · 命中 %d 项", idLabel, len(stageItems))).FontSize(10.5).TextColor(th.TextMuted)
 	})
 
 	// 3-Column Trello-style Kanban Board

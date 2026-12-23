@@ -355,6 +355,49 @@ func (a *Agent) ResolveIdentity(ctx context.Context) UserIdentity {
 	return id
 }
 
+// StageFilter returns the active stage code/prefix used to filter Kanban Yunxiao issues.
+func (a *Agent) StageFilter() string {
+	a.mu.RLock()
+	f := strings.TrimSpace(a.cfg.Yunxiao.StageFilter)
+	a.mu.RUnlock()
+	if f == "" {
+		return "[MeshBot]"
+	}
+	return f
+}
+
+// SetStageFilter persists a new stage code/prefix for filtering Kanban Yunxiao issues.
+func (a *Agent) SetStageFilter(filter string) {
+	filter = strings.TrimSpace(filter)
+	if filter == "" {
+		filter = "[MeshBot]"
+	}
+	a.mu.Lock()
+	a.cfg.Yunxiao.StageFilter = filter
+	if a.yx != nil {
+		a.yx.SetStageFilter(filter)
+	}
+	cfgCopy := *a.cfg
+	cfgPath := a.cfgPath
+	a.mu.Unlock()
+	if cfgPath != "" {
+		_ = config.Save(cfgPath, &cfgCopy)
+	}
+	a.addLog("🏷️ 当前阶段专属过滤编号已设为: %s", filter)
+	a.notifyUI(nil)
+}
+
+// SearchStageYunxiaoWorkItems fetches ONLY Yunxiao workitems matching the active stage code/prefix.
+func (a *Agent) SearchStageYunxiaoWorkItems(ctx context.Context, stageFilter string) ([]yunxiao.WorkItem, error) {
+	if a.yx == nil {
+		return nil, fmt.Errorf("云效客户端未初始化")
+	}
+	if strings.TrimSpace(stageFilter) == "" {
+		stageFilter = a.StageFilter()
+	}
+	return a.yx.SearchStageWorkItems(ctx, stageFilter, 20)
+}
+
 // SearchMyYunxiaoWorkItems fetches Yunxiao Projex workitems assigned to the current user.
 func (a *Agent) SearchMyYunxiaoWorkItems(ctx context.Context) ([]yunxiao.WorkItem, error) {
 	if a.yx == nil {

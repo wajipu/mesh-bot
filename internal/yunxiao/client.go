@@ -21,6 +21,7 @@ type Config struct {
 	AliyunBin      string   `json:"aliyun_bin,omitempty"`
 	OrganizationID string   `json:"organization_id,omitempty"`
 	SpaceID        string   `json:"space_id,omitempty"`
+	StageFilter    string   `json:"stage_filter,omitempty"` // Only show Kanban issues matching this stage code/prefix (default "[MeshBot]")
 	ScanRoots      []string `json:"scan_roots,omitempty"`
 }
 
@@ -44,8 +45,9 @@ func DefaultConfig() Config {
 		}
 	}
 	return Config{
-		Enabled:   true,
-		ScanRoots: roots,
+		Enabled:     true,
+		StageFilter: "[MeshBot]",
+		ScanRoots:   roots,
 	}
 }
 
@@ -427,6 +429,22 @@ func (c *Client) CurrentUser(ctx context.Context) (*CurrentUserInfo, error) {
 	return &u, nil
 }
 
+// SetStageFilter updates the in-memory stage prefix used when creating or filtering Bot issues.
+func (c *Client) SetStageFilter(filter string) {
+	c.mu.Lock()
+	c.cfg.StageFilter = strings.TrimSpace(filter)
+	c.mu.Unlock()
+}
+
+// SearchStageWorkItems queries ONLY Yunxiao workitems matching the current stage code/prefix.
+func (c *Client) SearchStageWorkItems(ctx context.Context, stageFilter string, perPage int) ([]WorkItem, error) {
+	stageFilter = strings.TrimSpace(stageFilter)
+	if stageFilter == "" {
+		return nil, nil
+	}
+	return c.SearchWorkItems(ctx, stageFilter, perPage)
+}
+
 // SearchMyWorkItems queries Yunxiao Projex workitems assigned to the current authenticated user.
 func (c *Client) SearchMyWorkItems(ctx context.Context, perPage int) ([]WorkItem, error) {
 	orgID, err := c.OrganizationID(ctx)
@@ -547,14 +565,21 @@ func (c *Client) GetWorkItem(ctx context.Context, workitemID string) (*WorkItem,
 	return &item, nil
 }
 
-// CreateBotWorkItem creates a MeshBot-dedicated Task workitem in Yunxiao Projex.
+// CreateBotWorkItem creates a MeshBot-dedicated Task workitem in Yunxiao Projex,
+// automatically tagging it with the active stage prefix (default "[MeshBot]").
 func (c *Client) CreateBotWorkItem(ctx context.Context, subject, description string) (*WorkItem, error) {
 	subject = strings.TrimSpace(subject)
 	if subject == "" {
 		return nil, fmt.Errorf("任务标题不能为空")
 	}
-	if !strings.HasPrefix(subject, "[MeshBot]") && !strings.HasPrefix(subject, "[Bot]") {
-		subject = "[MeshBot] " + subject
+	c.mu.Lock()
+	prefix := strings.TrimSpace(c.cfg.StageFilter)
+	c.mu.Unlock()
+	if prefix == "" {
+		prefix = "[MeshBot]"
+	}
+	if !strings.Contains(subject, prefix) {
+		subject = prefix + " " + subject
 	}
 	orgID, err := c.OrganizationID(ctx)
 	if err != nil {
