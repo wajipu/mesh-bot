@@ -1,0 +1,136 @@
+name: Release MeshBot
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build macOS (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-14
+          - arch: amd64
+            runner: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Build MeshBot.app (${{ matrix.arch }})
+        env:
+          GOARCH: ${{ matrix.arch }}
+          GOOS: darwin
+          CGO_ENABLED: "0"
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          fi
+          SHA="$(git rev-parse --short HEAD)"
+          APP_DIR="dist/MeshBot.app"
+          rm -rf "${APP_DIR}"
+          mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
+
+          go build \
+            -ldflags "-s -w -X mesh-bot/internal/updater.Version=${TAG} -X mesh-bot/internal/updater.CommitSHA=${SHA}" \
+            -o "${APP_DIR}/Contents/MacOS/mesh-bot" ./cmd/mesh-bot
+
+          cp assets/AppIcon.icns "${APP_DIR}/Contents/Resources/AppIcon.icns"
+          cp assets/logo.png "${APP_DIR}/Contents/Resources/logo.png"
+
+          cat > "${APP_DIR}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+            <key>CFBundleExecutable</key><string>mesh-bot</string>
+            <key>CFBundleIconFile</key><string>AppIcon</string>
+            <key>CFBundleIdentifier</key><string>com.meshbot.app</string>
+            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+            <key>CFBundleName</key><string>MeshBot</string>
+            <key>CFBundleDisplayName</key><string>MeshBot</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${TAG#v}</string>
+            <key>CFBundleVersion</key><string>${SHA}</string>
+            <key>LSMinimumSystemVersion</key><string>12.0</string>
+            <key>LSUIElement</key><true/>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+
+          codesign --force --deep --sign - "${APP_DIR}"
+          (cd dist && ditto -c -k --sequesterRsrc --keepParent MeshBot.app "MeshBot-darwin-${{ matrix.arch }}.zip")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: dist/MeshBot-darwin-${{ matrix.arch }}.zip
+
+  build-linux:
+    name: Build Linux Hub/Daemon (amd64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Build mesh-bot CLI
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          CGO_ENABLED: "0"
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          fi
+          SHA="$(git rev-parse --short HEAD)"
+          mkdir -p dist
+          go build \
+            -ldflags "-s -w -X mesh-bot/internal/updater.Version=${TAG} -X mesh-bot/internal/updater.CommitSHA=${SHA}" \
+            -o dist/mesh-bot ./cmd/mesh-bot
+          tar -czf dist/mesh-bot-linux-amd64.tar.gz -C dist mesh-bot
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-amd64
+          path: dist/mesh-bot-linux-amd64.tar.gz
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-macos, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref_name }}
+          name: "MeshBot ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref_name }}"
+          generate_release_notes: true
+          files: |
+            artifacts/MeshBot-darwin-arm64.zip
+            artifacts/MeshBot-darwin-amd64.zip
+            artifacts/mesh-bot-linux-amd64.tar.gz
