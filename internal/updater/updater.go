@@ -115,17 +115,25 @@ func checkGit(ctx context.Context, repoDir string) (*CheckResult, error) {
 	subject, _ := runCmd(ctx, repoDir, "git", "log", "-1", "--pretty=%s", "origin/main")
 	subject = strings.TrimSpace(subject)
 
+	latestTag, _ := runCmd(ctx, repoDir, "git", "describe", "--tags", "--abbrev=0", "origin/main")
+	latestTag = strings.TrimSpace(latestTag)
+	latestLabel := latestSHA
+	if latestTag != "" {
+		latestLabel = fmt.Sprintf("%s (%s)", latestTag, latestSHA)
+	}
+
 	res := &CheckResult{
 		CurrentVersion: Version,
 		CurrentCommit:  curSHA,
-		LatestCommit:   latestSHA,
+		LatestVersion:  latestTag,
+		LatestCommit:   latestLabel,
 		BehindCount:    behind,
 		HasUpdate:      behind > 0 || (curSHA != "" && latestSHA != "" && curSHA != latestSHA),
 		RepoDir:        repoDir,
 		Mode:           "git",
 	}
 	if res.HasUpdate {
-		res.Summary = fmt.Sprintf("发现新版本 %s（领先 %d 个提交：%s）", latestSHA, maxInt(behind, 1), subject)
+		res.Summary = fmt.Sprintf("领先 %d 个提交：%s", maxInt(behind, 1), subject)
 	} else {
 		res.Summary = fmt.Sprintf("已是最新版本 (%s)", curSHA)
 	}
@@ -189,7 +197,7 @@ func checkGitHubRelease(ctx context.Context) (*CheckResult, error) {
 
 	summary := fmt.Sprintf("已是最新版本 (v%s)", curVer)
 	if hasUpdate {
-		summary = fmt.Sprintf("发现新版本 %s，点击「立即更新」自动下载安装", rel.TagName)
+		summary = "点击右侧「立即更新」自动下载安装并重启"
 	}
 	return &CheckResult{
 		CurrentVersion: Version,

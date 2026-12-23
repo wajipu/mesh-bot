@@ -34,10 +34,11 @@ type appUI struct {
 	pokeCount       int
 	modelDraft    string
 	modelInit     bool
-	checkingUpd   bool
-	applyingUpd   bool
-	updateRes     *updater.CheckResult
-	updateErr     string
+	checkingUpd     bool
+	applyingUpd     bool
+	updateRes       *updater.CheckResult
+	updateErr       string
+	updateDismissed string
 	yxPickerOpen  bool
 	yxSearch      string
 	yxLoading     bool
@@ -516,25 +517,33 @@ func (u *appUI) render(c *ui.Context) {
 		gUpdRes := u.updateRes
 		gApplying := u.applyingUpd
 		gChecking := u.checkingUpd
+		gDismissed := u.updateDismissed
 		u.mu.RUnlock()
-		if gUpdRes != nil && gUpdRes.HasUpdate {
+		if gUpdRes != nil && gUpdRes.HasUpdate && gDismissed != gUpdRes.LatestCommit {
 			bannerBg := th.Warning
-			bannerBg.A = 30
+			bannerBg.A = 26
 			bannerBorder := th.Warning
-			bannerBorder.A = 90
+			bannerBorder.A = 80
 			ui.Row(c).FillWidth().Padding(8, 16).Background(bannerBg).Border(1, bannerBorder).
 				AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
-				ui.Column(c).Gap(1).Grow(1).Children(func() {
+				ui.Column(c).Gap(2).Grow(1).Children(func() {
 					ui.Text(c, fmt.Sprintf("发现新版本 %s", gUpdRes.LatestCommit)).FontSize(12).Bold().TextColor(th.Text)
-					ui.Text(c, gUpdRes.Summary).FontSize(10.5).TextColor(th.TextMuted)
+					ui.Text(c, truncateHead(gUpdRes.Summary, 68)).FontSize(10.5).TextColor(th.TextMuted)
 				})
-				btnLabel := "立即更新"
-				if gApplying {
-					btnLabel = "更新中..."
-				}
-				if ui.PrimaryButton(c, btnLabel).Clicked() && !gApplying {
-					u.runApplyUpdate()
-				}
+				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+					btnLabel := "立即更新"
+					if gApplying {
+						btnLabel = "更新中..."
+					}
+					if ui.PrimaryButton(c, btnLabel).Clicked() && !gApplying {
+						u.runApplyUpdate()
+					}
+					if !gApplying && ui.Button(c, "稍后").Clicked() {
+						u.mu.Lock()
+						u.updateDismissed = gUpdRes.LatestCommit
+						u.mu.Unlock()
+					}
+				})
 			})
 		}
 
