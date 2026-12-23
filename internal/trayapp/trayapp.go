@@ -125,8 +125,8 @@ func Run(ctx context.Context, ag *agent.Agent) error {
 		fly := mygo.NewFlyout(mygo.FlyoutOptions{
 			Tray:         t,
 			Placement:    mygo.PlacementBottom,
-			Width:        408,
-			Height:       536,
+			Width:        520,
+			Height:       600,
 			Popover:      true,
 			Focusable:    true,
 			Hidden:       true,
@@ -705,7 +705,7 @@ func (u *appUI) renderOverviewTab(c *ui.Context, th *ui.Theme, st protocol.HubSt
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
 						ui.Column(c).Gap(2).Grow(1).Children(func() {
 							ui.Text(c, emptyOr(rc.Name, rc.Path)).FontSize(13).Bold().TextColor(th.Text)
-							ui.Text(c, truncatePath(rc.Path, 38)).FontSize(10.5).TextColor(th.TextMuted)
+							ui.Text(c, truncatePath(rc.Path, 54)).FontSize(10.5).TextColor(th.TextMuted)
 						})
 						if ui.Switch(c, &on).Clicked() {
 							u.ag.ToggleRepoEnabled(rc.Path)
@@ -953,7 +953,7 @@ func (u *appUI) renderBranchNode(c *ui.Context, th *ui.Theme, repoID int64, br y
 			ui.Text(c, fmt.Sprintf("%s · %s", br.Commit.ShortID, br.Commit.AuthorName)).FontSize(10).TextColor(th.TextMuted)
 		})
 		if !isSelected && br.Commit.Title != "" {
-			ui.Text(c, "    "+truncateHead(br.Commit.Title, 42)).FontSize(10).TextColor(th.TextMuted)
+			ui.Text(c, "    "+truncateHead(br.Commit.Title, 58)).FontSize(10).TextColor(th.TextMuted)
 		}
 	}).Clicked() {
 		if isSelected {
@@ -990,7 +990,7 @@ func (u *appUI) renderBranchNode(c *ui.Context, th *ui.Theme, repoID int64, br y
 						ui.Text(c, fmt.Sprintf("• %s  %s", commit.ShortID, commit.AuthorName)).FontSize(10.5).Bold().TextColor(th.Text)
 						ui.Text(c, shortTime).FontSize(9.5).TextColor(th.TextMuted)
 					})
-					ui.Text(c, "  "+truncateHead(commit.Title, 44)).FontSize(10.5).TextColor(th.TextMuted)
+					ui.Text(c, "  "+truncateHead(commit.Title, 60)).FontSize(10.5).TextColor(th.TextMuted)
 				}).Clicked() {
 					mygo.Clipboard.WriteText(commit.ShortID)
 					u.showToast("已复制 Commit " + commit.ShortID)
@@ -1072,7 +1072,7 @@ func (u *appUI) renderYunxiaoPicker(c *ui.Context, th *ui.Theme, cfg config.Conf
 					})
 					sub := repo.PathWithNamespace
 					if repo.LocalPath != "" {
-						sub = truncatePath(repo.LocalPath, 34)
+						sub = truncatePath(repo.LocalPath, 48)
 					}
 					ui.Text(c, sub).FontSize(10).TextColor(th.TextMuted)
 				})
