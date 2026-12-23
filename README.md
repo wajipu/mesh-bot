@@ -52,3 +52,14 @@ go build -o bin/mesh-bot ./cmd/mesh-bot
 # 手动触发一次自检 + 全员冲突检测
 ./bin/mesh-bot trigger
 ```
+
+## 安装 Agent Skill
+
+让本机的 AI 编程助手（Antigravity / Claude Code / Codex 等）直接学会使用和查询 MeshBot：
+
+```bash
+./scripts/install-skill.sh
+```
+
+Skill 源文件位于 [skills/mesh-bot/SKILL.md](skills/mesh-bot/SKILL.md)。
+
