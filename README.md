@@ -14,35 +14,9 @@
 
 ## 系统架构
 
-```mermaid
-flowchart TB
-    subgraph DevA["开发者 A 本机 (队长 / 可内嵌 Hub)"]
-        A_IDE["开发 Agent / Git<br/>(Antigravity / Claude / Codex)"]
-        A_MCP["MeshBot MCP (stdio)<br/>review / create_mr / stage"]
-        A_BOT["A 的 MeshBot Daemon<br/>+ MyGo 原生状态栏"]
-        A_AI["A 本机 AI CLI<br/>(codex / claude / agy)"]
-        HUB["轻量内网 Hub (:19810 HTTP+SSE)<br/>+ UDP :19819 自动发现"]
-        A_IDE <--> A_MCP <--> A_BOT
-        A_BOT -->|"① 谁提交，谁自检"| A_AI
-        A_BOT <-->|"快照广播 / 状态同步"| HUB
-    end
-
-    subgraph DevB["开发者 B / C 本机 (内网队友)"]
-        B_BOT["B 的 MeshBot Daemon<br/>+ MyGo 原生状态栏"]
-        B_L1["L1 零侵入文本预检<br/>(git merge-tree / 临时 worktree)"]
-        B_L2["L2 AI 语义/接口冲突分析"]
-        B_BOT --> B_L1 --> B_L2
-    end
-
-    subgraph External["外部协同平台"]
-        YX["阿里云云效 (众流组织)<br/>Codeup MR + Projex 工单评论"]
-        FS["飞书研发群机器人<br/>(仅多人冲突 / 需拍板 / 阶段同步)"]
-    end
-
-    HUB <-->|"② 谁在写，谁护盘 (LAN / SSH)"| B_BOT
-    A_BOT -->|"③ 写审查评论 / PASS 后提 MR 暂停"| YX
-    HUB -->|"④ 多人协调卡片 + 回调"| FS
-```
+<p align="center">
+  <img src="assets/architecture.svg" width="100%" alt="MeshBot 系统架构图" />
+</p>
 
 ### 核心设计原则
 | 层级 | 职责 | 关键技术 |

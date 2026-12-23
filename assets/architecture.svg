@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 540" width="980" height="540" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Helvetica Neue', sans-serif">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+    </marker>
+    <marker id="arrowPurple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#c084fc"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24"/>
+    </marker>
+  </defs>
+
+  <!-- Background -->
+  <rect width="980" height="540" rx="16" fill="url(#bgGrad)"/>
+
+  <!-- Title -->
+  <text x="490" y="38" text-anchor="middle" fill="#f8fafc" font-size="20" font-weight="700">MeshBot 内网多人实时协同评审与冲突护盘架构</text>
+  <text x="490" y="58" text-anchor="middle" fill="#94a3b8" font-size="12">纯 Go + MyGo 原生状态栏 · 零侵入 L1/L2 冲突检测 · MCP 闭环 · 云效 MR &amp; 飞书群协同</text>
+
+  <!-- Dev A Container -->
+  <rect x="28" y="80" width="435" height="310" rx="12" fill="#1e293b" stroke="#38bdf8" stroke-width="1.5" stroke-opacity="0.6"/>
+  <text x="46" y="104" fill="#38bdf8" font-size="13" font-weight="700">开发者 A 本机（队长 / 可内嵌 Hub）</text>
+
+  <!-- A: Dev Agent -->
+  <rect x="46" y="118" width="185" height="58" rx="8" fill="#0f172a" stroke="#475569"/>
+  <text x="138" y="141" text-anchor="middle" fill="#f1f5f9" font-size="12.5" font-weight="600">开发 Agent / Git</text>
+  <text x="138" y="160" text-anchor="middle" fill="#94a3b8" font-size="10.5">Antigravity / Claude / Codex</text>
+
+  <!-- A: MCP -->
+  <rect x="260" y="118" width="185" height="58" rx="8" fill="#0f172a" stroke="#c084fc"/>
+  <text x="352" y="141" text-anchor="middle" fill="#e9d5ff" font-size="12.5" font-weight="600">MeshBot MCP (stdio)</text>
+  <text x="352" y="160" text-anchor="middle" fill="#a78bfa" font-size="10.5">review / create_mr / stage</text>
+
+  <!-- A: Bot Daemon + MyGo -->
+  <rect x="46" y="206" width="185" height="66" rx="8" fill="#172554" stroke="#38bdf8" stroke-width="1.5"/>
+  <text x="138" y="232" text-anchor="middle" fill="#f8fafc" font-size="12.5" font-weight="700">A 的 MeshBot Daemon</text>
+  <text x="138" y="252" text-anchor="middle" fill="#7dd3fc" font-size="10.5">+ MyGo 原生顶部状态栏看板</text>
+
+  <!-- A: Local AI CLI -->
+  <rect x="260" y="206" width="185" height="66" rx="8" fill="#0f172a" stroke="#34d399"/>
+  <text x="352" y="232" text-anchor="middle" fill="#d1fae5" font-size="12.5" font-weight="600">A 本机 AI CLI 自检</text>
+  <text x="352" y="252" text-anchor="middle" fill="#6ee7b7" font-size="10.5">codex / claude / agy / 兜底</text>
+
+  <!-- Embedded Hub -->
+  <rect x="46" y="302" width="399" height="68" rx="8" fill="#1e1b4b" stroke="#818cf8" stroke-width="1.5"/>
+  <text x="245" y="328" text-anchor="middle" fill="#e0e7ff" font-size="13" font-weight="700">轻量内网 Hub（:19810 HTTP + SSE）</text>
+  <text x="245" y="349" text-anchor="middle" fill="#a5b4fc" font-size="11">UDP :19819 局域网零配置自动发现 · 快照广播 · 离线兜底预检</text>
+
+  <!-- Dev B Container -->
+  <rect x="518" y="80" width="434" height="310" rx="12" fill="#1e293b" stroke="#34d399" stroke-width="1.5" stroke-opacity="0.6"/>
+  <text x="536" y="104" fill="#34d399" font-size="13" font-weight="700">开发者 B / C 本机（内网在线队友）</text>
+
+  <!-- B: Bot Daemon -->
+  <rect x="536" y="122" width="398" height="62" rx="8" fill="#064e3b" stroke="#34d399" stroke-width="1.5"/>
+  <text x="735" y="148" text-anchor="middle" fill="#ecfdf5" font-size="13" font-weight="700">B / C 各自的 MeshBot Daemon + MyGo 状态栏</text>
+  <text x="735" y="168" text-anchor="middle" fill="#6ee7b7" font-size="10.5">收到 A 的变更快照后立即在本机触发零侵入护盘</text>
+
+  <!-- B: L1 -->
+  <rect x="536" y="212" width="398" height="62" rx="8" fill="#0f172a" stroke="#38bdf8"/>
+  <text x="735" y="238" text-anchor="middle" fill="#e0f2fe" font-size="12.5" font-weight="600">L1 零侵入文本合并预检</text>
+  <text x="735" y="258" text-anchor="middle" fill="#94a3b8" font-size="10.5">git merge-tree / 隔离临时 worktree（绝不污染工作区，支持 WIP）</text>
+
+  <!-- B: L2 -->
+  <rect x="536" y="302" width="398" height="68" rx="8" fill="#0f172a" stroke="#fbbf24"/>
+  <text x="735" y="328" text-anchor="middle" fill="#fef3c7" font-size="12.5" font-weight="600">L2 AI 语义 / 接口冲突分析</text>
+  <text x="735" y="349" text-anchor="middle" fill="#fcd34d" font-size="10.5">跨文件签名变更预警 · 自动生成可复制修复指令并回报 Hub</text>
+
+  <!-- External Platforms Bottom -->
+  <rect x="28" y="424" width="435" height="88" rx="12" fill="#1e293b" stroke="#c084fc" stroke-width="1.5" stroke-opacity="0.7"/>
+  <text x="245" y="452" text-anchor="middle" fill="#e9d5ff" font-size="13.5" font-weight="700">阿里云云效（众流组织 63043643cb9d006848793bd7）</text>
+  <text x="245" y="474" text-anchor="middle" fill="#cbd5e1" font-size="11">Codeup：拉取项目/分支 · PASS 后提 MR 到开发分支即暂停（不自动合并）</text>
+  <text x="245" y="494" text-anchor="middle" fill="#94a3b8" font-size="11">Projex：按全局项目编号过滤工单 · 自动写入 Bot 审查评论</text>
+
+  <rect x="518" y="424" width="434" height="88" rx="12" fill="#1e293b" stroke="#fbbf24" stroke-width="1.5" stroke-opacity="0.7"/>
+  <text x="735" y="452" text-anchor="middle" fill="#fef3c7" font-size="13.5" font-weight="700">飞书研发群企业机器人（长连接 WebSocket）</text>
+  <text x="735" y="474" text-anchor="middle" fill="#cbd5e1" font-size="11">单人自检留本机 · 仅推送跨人冲突 / 需拍板 / 阶段流转卡片</text>
+  <text x="735" y="494" text-anchor="middle" fill="#94a3b8" font-size="11">支持群内按钮回调（已对齐 / 拍板）与 @MeshBot 重检</text>
+
+  <!-- Arrows -->
+  <!-- IDE <-> MCP -->
+  <line x1="231" y1="147" x2="258" y2="147" stroke="#c084fc" stroke-width="1.8" marker-start="url(#arrowPurple)" marker-end="url(#arrowPurple)"/>
+  <!-- MCP -> Bot -->
+  <path d="M 352 176 L 352 192 L 138 192 L 138 204" fill="none" stroke="#c084fc" stroke-width="1.6" marker-end="url(#arrowPurple)"/>
+  <!-- Bot -> AI (①) -->
+  <line x1="231" y1="239" x2="258" y2="239" stroke="#34d399" stroke-width="1.8" marker-end="url(#arrowGreen)"/>
+  <text x="245" y="232" text-anchor="middle" fill="#34d399" font-size="10" font-weight="700">①自检</text>
+  <!-- Bot <-> Hub -->
+  <line x1="138" y1="272" x2="138" y2="300" stroke="#38bdf8" stroke-width="1.8" marker-start="url(#arrowBlue)" marker-end="url(#arrowBlue)"/>
+  <!-- Hub <-> Dev B (②) -->
+  <path d="M 445 336 L 490 336 L 490 153 L 534 153" fill="none" stroke="#38bdf8" stroke-width="2" marker-start="url(#arrowBlue)" marker-end="url(#arrowBlue)"/>
+  <rect x="462" y="230" width="56" height="22" rx="6" fill="#0f172a" stroke="#38bdf8"/>
+  <text x="490" y="245" text-anchor="middle" fill="#7dd3fc" font-size="10.5" font-weight="700">②护盘</text>
+  <!-- B -> L1 -> L2 -->
+  <line x1="735" y1="184" x2="735" y2="210" stroke="#34d399" stroke-width="1.8" marker-end="url(#arrowGreen)"/>
+  <line x1="735" y1="274" x2="735" y2="300" stroke="#fbbf24" stroke-width="1.8" marker-end="url(#arrowAmber)"/>
+  <!-- Hub -> Yunxiao (③) -->
+  <line x1="245" y1="370" x2="245" y2="422" stroke="#c084fc" stroke-width="1.8" marker-end="url(#arrowPurple)"/>
+  <rect x="195" y="388" width="100" height="20" rx="6" fill="#0f172a" stroke="#c084fc"/>
+  <text x="245" y="402" text-anchor="middle" fill="#e9d5ff" font-size="10" font-weight="700">③评论 / 提 MR</text>
+  <!-- Hub -> Feishu (④) -->
+  <path d="M 380 370 L 380 404 L 735 404 L 735 422" fill="none" stroke="#fbbf24" stroke-width="1.8" marker-end="url(#arrowAmber)"/>
+  <rect x="520" y="394" width="108" height="20" rx="6" fill="#0f172a" stroke="#fbbf24"/>
+  <text x="574" y="408" text-anchor="middle" fill="#fef3c7" font-size="10" font-weight="700">④多人冲突推送</text>
+</svg>
