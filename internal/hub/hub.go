@@ -37,6 +37,7 @@ type Hub struct {
 	feishu       *notify.FeishuClient
 	feishuCancel context.CancelFunc
 	notifiedIDs  map[string]bool
+	teamSettings protocol.TeamSettings
 
 	server *http.Server
 }
@@ -173,6 +174,7 @@ func (h *Hub) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/reviews", h.handlePublishReview)
 	mux.HandleFunc("/api/v1/conflicts", h.handlePublishConflict)
 	mux.HandleFunc("/api/v1/check-all", h.handleCheckAll)
+	mux.HandleFunc("/api/v1/team-settings", h.handleTeamSettings)
 	return mux
 }
 
@@ -206,6 +208,47 @@ func (h *Hub) Shutdown(ctx context.Context) error {
 	return h.server.Shutdown(ctx)
 }
 
+// SetTeamSettings updates shared non-secret team settings (stage_filter, feishu_chat_id)
+// and broadcasts them to all connected peers.
+func (h *Hub) SetTeamSettings(ts protocol.TeamSettings) {
+	h.mu.Lock()
+	if ts.StageFilter != "" {
+		h.teamSettings.StageFilter = ts.StageFilter
+	}
+	if ts.FeishuChatID != "" {
+		h.teamSettings.FeishuChatID = ts.FeishuChatID
+	}
+	cp := h.teamSettings
+	h.mu.Unlock()
+
+	h.broadcast(protocol.HubEvent{
+		Type:      protocol.EventTeamSettings,
+		Timestamp: time.Now().UTC(),
+		Payload:   cp,
+	}, "")
+}
+
+func (h *Hub) handleTeamSettings(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		h.mu.RLock()
+		cp := h.teamSettings
+		h.mu.RUnlock()
+		writeJSON(w, http.StatusOK, cp)
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var ts protocol.TeamSettings
+	if err := json.NewDecoder(r.Body).Decode(&ts); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	h.SetTeamSettings(ts)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 func (h *Hub) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":   true,
@@ -235,13 +278,19 @@ func (h *Hub) StateSnapshot() protocol.HubState {
 
 	reviews := append([]protocol.ReviewReport(nil), h.reviews...)
 	conflicts := append([]protocol.ConflictReport(nil), h.conflicts...)
+	var ts *protocol.TeamSettings
+	if h.teamSettings.StageFilter != "" || h.teamSettings.FeishuChatID != "" {
+		cp := h.teamSettings
+		ts = &cp
+	}
 
 	return protocol.HubState{
-		Connected: true,
-		Peers:     peers,
-		Reviews:   reviews,
-		Conflicts: conflicts,
-		UpdatedAt: time.Now().UTC(),
+		Connected:    true,
+		TeamSettings: ts,
+		Peers:        peers,
+		Reviews:      reviews,
+		Conflicts:    conflicts,
+		UpdatedAt:    time.Now().UTC(),
 	}
 }
 

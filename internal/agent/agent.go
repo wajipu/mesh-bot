@@ -249,6 +249,10 @@ func (a *Agent) Start(parentCtx context.Context) error {
 
 	if cfg.EmbedHub {
 		h := hub.New()
+		h.SetTeamSettings(protocol.TeamSettings{
+			StageFilter:  a.StageFilter(),
+			FeishuChatID: strings.TrimSpace(cfg.Feishu.ChatID),
+		})
 		if fc := notify.NewFeishuClient(cfg.Feishu); fc != nil {
 			h.SetFeishu(fc)
 			a.addLog("飞书群多人协调 Webhook 已启用（仅推送跨人冲突与需拍板事项）")
@@ -386,7 +390,48 @@ func (a *Agent) SetStageFilter(filter string) {
 		_ = config.Save(cfgPath, &cfgCopy)
 	}
 	a.addLog("🏷️ 当前阶段专属过滤编号已设为: %s", filter)
+	// Broadcast to Hub so all connected colleagues sync to the same project stage code
+	go func(f, chatID string) {
+		_ = a.postJSON(context.Background(), a.hubURL()+"/api/v1/team-settings", protocol.TeamSettings{
+			StageFilter:  f,
+			FeishuChatID: strings.TrimSpace(chatID),
+		})
+	}(filter, cfgCopy.Feishu.ChatID)
 	a.notifyUI(nil)
+}
+
+// applyTeamSettings adopts shared non-secret team settings broadcast by the Hub
+// (active project stage_filter and Feishu group chat_id) so newly connected colleagues
+// immediately see the team's Kanban tasks and can send via their own lark-cli agent.
+func (a *Agent) applyTeamSettings(ts *protocol.TeamSettings) {
+	if ts == nil {
+		return
+	}
+	a.mu.Lock()
+	changed := false
+	if sf := strings.TrimSpace(ts.StageFilter); sf != "" && strings.TrimSpace(a.cfg.Yunxiao.StageFilter) != sf {
+		a.cfg.Yunxiao.StageFilter = sf
+		if a.yx != nil {
+			a.yx.SetStageFilter(sf)
+		}
+		changed = true
+	}
+	if cid := strings.TrimSpace(ts.FeishuChatID); cid != "" && strings.TrimSpace(a.cfg.Feishu.ChatID) == "" {
+		a.cfg.Feishu.ChatID = cid
+		a.cfg.Feishu.Enabled = true
+		a.cfg.Feishu.UseLarkCLI = true
+		changed = true
+	}
+	cfgCopy := *a.cfg
+	cfgPath := a.cfgPath
+	a.mu.Unlock()
+
+	if changed {
+		if cfgPath != "" {
+			_ = config.Save(cfgPath, &cfgCopy)
+		}
+		a.addLog("📡 已从内网 Hub 自动同步团队配置 (项目编号=%s)", cfgCopy.Yunxiao.StageFilter)
+	}
 }
 
 // SearchStageYunxiaoWorkItems fetches ONLY Yunxiao workitems matching the active stage code/prefix.
@@ -1765,6 +1810,19 @@ func (a *Agent) handleHubEvent(ctx context.Context, evtType protocol.HubEventTyp
 		st.Connected = true
 		a.state = st
 		a.mu.Unlock()
+		a.applyTeamSettings(st.TeamSettings)
+		a.notifyUI(nil)
+
+	case protocol.EventTeamSettings:
+		var ts protocol.TeamSettings
+		if err := json.Unmarshal(payload, &ts); err != nil {
+			return
+		}
+		a.mu.Lock()
+		cp := ts
+		a.state.TeamSettings = &cp
+		a.mu.Unlock()
+		a.applyTeamSettings(&ts)
 		a.notifyUI(nil)
 
 	case protocol.EventPeerUpdate:

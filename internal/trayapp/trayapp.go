@@ -61,6 +61,7 @@ type appUI struct {
 	identity         agent.UserIdentity
 	stageFilterDraft string
 	stageFilterInit  bool
+	lastSyncedStage  string
 	expandedTasks    map[string]bool
 	toastText        string
 	toastExp         time.Time
@@ -90,7 +91,21 @@ func Run(ctx context.Context, ag *agent.Agent) error {
 		viewModel.mu.Lock()
 		viewModel.state = st
 		fly := viewModel.flyout
+		var syncedStage string
+		if st.TeamSettings != nil && strings.TrimSpace(st.TeamSettings.StageFilter) != "" {
+			sf := strings.TrimSpace(st.TeamSettings.StageFilter)
+			if sf != viewModel.lastSyncedStage {
+				viewModel.lastSyncedStage = sf
+				viewModel.stageFilterDraft = sf
+				viewModel.stageFilterInit = true
+				viewModel.yxIssues = nil
+				syncedStage = sf
+			}
+		}
 		viewModel.mu.Unlock()
+		if syncedStage != "" {
+			go viewModel.syncIdentityAndIssues()
+		}
 
 		trayMu.Lock()
 		t := tray

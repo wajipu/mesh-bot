@@ -166,8 +166,16 @@ const (
 	EventReviewReport      HubEventType = "review_report"
 	EventConflictReport    HubEventType = "conflict_report"
 	EventRecheckRequest    HubEventType = "recheck_request"
+	EventTeamSettings      HubEventType = "team_settings"
 	EventNotification      HubEventType = "notification"
 )
+
+// TeamSettings holds non-secret shared team settings pushed by the Hub to all connected peers
+// (e.g. active project stage filter "[汇付]" and Feishu group chat_id for per-dev lark-cli).
+type TeamSettings struct {
+	StageFilter  string `json:"stage_filter,omitempty"`
+	FeishuChatID string `json:"feishu_chat_id,omitempty"`
+}
 
 // HubEvent is the envelope streamed over SSE.
 type HubEvent struct {
@@ -178,15 +186,16 @@ type HubEvent struct {
 
 // HubState is the full state snapshot returned by Hub and local Agent API.
 type HubState struct {
-	HubURL    string           `json:"hub_url,omitempty"`
-	Connected bool             `json:"connected"`
-	Paused    bool             `json:"paused"`
-	SelfPeer  *PeerInfo        `json:"self_peer,omitempty"`
-	Peers     []PeerInfo       `json:"peers"`
-	Reviews   []ReviewReport   `json:"reviews"`
-	Conflicts []ConflictReport `json:"conflicts"`
-	Logs      []string         `json:"logs,omitempty"`
-	UpdatedAt time.Time        `json:"updated_at"`
+	HubURL       string           `json:"hub_url,omitempty"`
+	Connected    bool             `json:"connected"`
+	Paused       bool             `json:"paused"`
+	TeamSettings *TeamSettings    `json:"team_settings,omitempty"`
+	SelfPeer     *PeerInfo        `json:"self_peer,omitempty"`
+	Peers        []PeerInfo       `json:"peers"`
+	Reviews      []ReviewReport   `json:"reviews"`
+	Conflicts    []ConflictReport `json:"conflicts"`
+	Logs         []string         `json:"logs,omitempty"`
+	UpdatedAt    time.Time        `json:"updated_at"`
 }
 
 // PublishSnapshotResponse returns offline peers' cached snapshots for fallback pre-check.
