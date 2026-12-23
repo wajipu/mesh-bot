@@ -14,6 +14,10 @@ mkdir -p "${OUT_DIR}/Contents/MacOS" "${OUT_DIR}/Contents/Resources"
 go build -ldflags "${LDFLAGS}" -o "${OUT_DIR}/Contents/MacOS/mesh-bot" ./cmd/mesh-bot
 go build -ldflags "${LDFLAGS}" -o "${ROOT_DIR}/bin/mesh-bot" ./cmd/mesh-bot
 
+if [ -f "${ROOT_DIR}/assets/AppIcon.icns" ]; then
+  cp "${ROOT_DIR}/assets/AppIcon.icns" "${OUT_DIR}/Contents/Resources/AppIcon.icns"
+fi
+
 cat > "${OUT_DIR}/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -23,6 +27,8 @@ cat > "${OUT_DIR}/Contents/Info.plist" <<'EOF'
     <string>zh_CN</string>
     <key>CFBundleExecutable</key>
     <string>mesh-bot</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.meshbot.desktop</string>
     <key>CFBundleInfoDictionaryVersion</key>

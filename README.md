@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" width="128" alt="MeshBot Logo" />
+</p>
+
 # MeshBot — 内网多人实时协同评审与冲突检测 Bot（MyGo 状态栏版）
 
 **MeshBot** 是一个面向内网多人协作的全新分布式 Bot 系统：
