@@ -580,6 +580,8 @@ func (u *appUI) render(c *ui.Context) {
 }
 
 type kanbanCard struct {
+	reportID   string
+	canAutoFix bool
 	labelColor ui.Color
 	labelText  string
 	title      string
@@ -665,6 +667,8 @@ func (u *appUI) renderKanbanTab(c *ui.Context, th *ui.Theme, st protocol.HubStat
 		case protocol.ReviewIssues, protocol.ReviewWarn, protocol.ReviewNeedsDecision, protocol.ReviewError:
 			lbl, col := reviewStyle(th, r.Status)
 			todoCards = append(todoCards, kanbanCard{
+				reportID:   r.ReportID,
+				canAutoFix: r.Status == protocol.ReviewIssues || r.Status == protocol.ReviewWarn,
 				labelColor: col,
 				labelText:  lbl,
 				title:      r.RepoName,
@@ -749,15 +753,25 @@ func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, do
 				}
 
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-					if card.fixPrompt != "" {
-						pText := card.fixPrompt
-						if ui.Button(c, "复制修复").Clicked() {
-							mygo.Clipboard.WriteText(pText)
-							u.showToast("已复制修复指令")
+					ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+						if card.canAutoFix && card.reportID != "" {
+							rid := card.reportID
+							if ui.PrimaryButton(c, "自动修复").Clicked() {
+								if err := u.ag.TriggerAutoFix(u.ctx, rid); err != nil {
+									u.showToast("无法启动修复: " + err.Error())
+								} else {
+									u.showToast("已启动本地 AI 自动修复循环")
+								}
+							}
 						}
-					} else {
-						ui.Spacer(c)
-					}
+						if card.fixPrompt != "" {
+							pText := card.fixPrompt
+							if ui.Button(c, "复制").Clicked() {
+								mygo.Clipboard.WriteText(pText)
+								u.showToast("已复制修复指令")
+							}
+						}
+					})
 					ui.Row(c).Gap(3).AlignItems(ui.Center).Children(func() {
 						for _, m := range card.members {
 							ui.Box(c).Size(20, 20).Radius(10).Background(peerAvatarColor(m)).Center().Children(func() {
@@ -841,6 +855,11 @@ func (u *appUI) renderProjectsTab(c *ui.Context, th *ui.Theme, st protocol.HubSt
 								if ui.Button(c, "扫描").Clicked() {
 									go u.ag.ScanAndPublishRepo(u.ctx, rc, true)
 									u.showToast("正在扫描 " + rc.Name)
+								}
+								if webURL := rc.WebURL(); webURL != "" {
+									if ui.Button(c, "打开云效").Clicked() {
+										_ = mygo.Shell.OpenExternal(webURL)
+									}
 								}
 								if rc.YunxiaoRepoID > 0 {
 									brLabel := "分支"
@@ -1407,6 +1426,10 @@ func (u *appUI) renderSettingsTab(c *ui.Context, th *ui.Theme, cfg config.Config
 	ui.Column(c).FillWidth().Padding(4, 12).Radius(10).Background(cardBg).Border(1, cardBorder).Children(func() {
 		u.switchRow(c, th, "自动单人代码自检", "commit 后由本机 AI CLI 审查", cfg.AutoSelfReview, func() {
 			u.ag.UpdatePolicy(func(c *config.Config) { c.AutoSelfReview = !c.AutoSelfReview })
+		})
+		ui.Divider(c)
+		u.switchRow(c, th, "自动循环修复自检问题 (auto_fix)", fmt.Sprintf("发现问题自动原地修复并复检（最多 %d 轮）", cfg.MaxFixRounds), cfg.AutoFix, func() {
+			u.ag.UpdatePolicy(func(c *config.Config) { c.AutoFix = !c.AutoFix })
 		})
 		ui.Divider(c)
 		u.switchRow(c, th, "自动护盘跨人冲突检测", "收到队友广播时零侵入对比冲突", cfg.AutoGuardCheck, func() {

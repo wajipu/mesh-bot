@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"strings"
 
 	"mesh-bot/internal/notify"
 	"mesh-bot/internal/yunxiao"
@@ -19,6 +20,7 @@ type RepoConfig struct {
 	RepoID               string   `json:"repo_id,omitempty"` // Auto-derived if empty
 	Name                 string   `json:"name,omitempty"`    // Auto-derived from dir name if empty
 	YunxiaoRepoID        int64    `json:"yunxiao_repo_id,omitempty"`
+	YunxiaoWebURL        string   `json:"yunxiao_web_url,omitempty"`
 	Enabled              *bool    `json:"enabled,omitempty"` // nil means true
 	AutoSelfReview       *bool    `json:"auto_self_review,omitempty"`
 	AutoGuardCheck       *bool    `json:"auto_guard_check,omitempty"`
@@ -34,6 +36,17 @@ func (r RepoConfig) IsEnabled() bool {
 		return true
 	}
 	return *r.Enabled
+}
+
+// WebURL returns the Yunxiao (or Git host) browser URL for this repository, if known.
+func (r RepoConfig) WebURL() string {
+	if strings.TrimSpace(r.YunxiaoWebURL) != "" {
+		return strings.TrimSpace(r.YunxiaoWebURL)
+	}
+	if strings.HasPrefix(r.RepoID, "codeup.aliyun.com/") || strings.HasPrefix(r.RepoID, "github.com/") {
+		return "https://" + r.RepoID
+	}
+	return ""
 }
 
 // ProjectFileConfig is an optional repo-root `.mesh-bot.json` shared by the team.
@@ -90,6 +103,8 @@ type Config struct {
 	// Processing & noise-control policies
 	Paused               bool     `json:"paused"`
 	AutoSelfReview       bool     `json:"auto_self_review"`
+	AutoFix              bool     `json:"auto_fix"`
+	MaxFixRounds         int      `json:"max_fix_rounds"`
 	AutoGuardCheck       bool     `json:"auto_guard_check"`
 	AutoSemanticCheck    bool     `json:"auto_semantic_check"`
 	EnableWIPWatch       bool     `json:"enable_wip_watch"`
@@ -136,6 +151,8 @@ func Default() *Config {
 		Concurrency:          3,
 		Paused:               false,
 		AutoSelfReview:       true,
+		AutoFix:              false,
+		MaxFixRounds:         3,
 		AutoGuardCheck:       true,
 		AutoSemanticCheck:    true,
 		EnableWIPWatch:       true,
@@ -190,6 +207,9 @@ func Load(path string) (*Config, error) {
 	}
 	if cfg.WIPDebounceSec < 0 {
 		cfg.WIPDebounceSec = 0
+	}
+	if cfg.MaxFixRounds <= 0 {
+		cfg.MaxFixRounds = 3
 	}
 	if cfg.AIBins == nil {
 		cfg.AIBins = map[string]string{}

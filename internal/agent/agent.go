@@ -324,20 +324,20 @@ func (a *Agent) ListYunxiaoCommits(ctx context.Context, yxRepoID int64, branch s
 }
 
 // AddYunxiaoRepo adds a matched local clone of a Yunxiao repository to watched repos,
-// setting its Yunxiao name and ID before triggering the first scan.
+// setting its Yunxiao name, ID, and WebURL before triggering the first scan.
 func (a *Agent) AddYunxiaoRepo(ctx context.Context, yxRepo yunxiao.Repository) (*config.RepoConfig, error) {
 	if yxRepo.LocalPath == "" {
 		return nil, fmt.Errorf("项目 %s 尚未在本机克隆", yxRepo.Name)
 	}
-	return a.addRepoWithMeta(ctx, yxRepo.LocalPath, yxRepo.Name, yxRepo.ID, true)
+	return a.addRepoWithMeta(ctx, yxRepo.LocalPath, yxRepo.Name, yxRepo.ID, yxRepo.WebURL, true)
 }
 
 // AddRepo adds a local git repo to watch, installs post-commit hook, saves config, and triggers initial sync.
 func (a *Agent) AddRepo(ctx context.Context, repoPath string, installHook bool) (*config.RepoConfig, error) {
-	return a.addRepoWithMeta(ctx, repoPath, "", 0, installHook)
+	return a.addRepoWithMeta(ctx, repoPath, "", 0, "", installHook)
 }
 
-func (a *Agent) addRepoWithMeta(ctx context.Context, repoPath, overrideName string, yxRepoID int64, installHook bool) (*config.RepoConfig, error) {
+func (a *Agent) addRepoWithMeta(ctx context.Context, repoPath, overrideName string, yxRepoID int64, yxWebURL string, installHook bool) (*config.RepoConfig, error) {
 	absPath, err := filepath.Abs(repoPath)
 	if err != nil {
 		return nil, err
@@ -355,6 +355,9 @@ func (a *Agent) addRepoWithMeta(ctx context.Context, repoPath, overrideName stri
 		if a.cfg.Repos[i].Path == absPath {
 			if yxRepoID > 0 {
 				a.cfg.Repos[i].YunxiaoRepoID = yxRepoID
+			}
+			if strings.TrimSpace(yxWebURL) != "" {
+				a.cfg.Repos[i].YunxiaoWebURL = strings.TrimSpace(yxWebURL)
 			}
 			if strings.TrimSpace(overrideName) != "" {
 				a.cfg.Repos[i].Name = strings.TrimSpace(overrideName)
@@ -375,6 +378,7 @@ func (a *Agent) addRepoWithMeta(ctx context.Context, repoPath, overrideName stri
 		RepoID:        repoID,
 		Name:          repoName,
 		YunxiaoRepoID: yxRepoID,
+		YunxiaoWebURL: strings.TrimSpace(yxWebURL),
 		Enabled:       config.BoolPtr(true),
 	}
 	if pc := config.LoadProjectFileConfig(absPath); pc != nil {
@@ -771,6 +775,12 @@ func (a *Agent) runSelfReview(ctx context.Context, repoPath string, snap protoco
 			Body:      final.Summary,
 			CreatedAt: time.Now().UTC(),
 		})
+		a.mu.RLock()
+		autoFixOn := a.cfg.AutoFix
+		a.mu.RUnlock()
+		if autoFixOn && final.PeerID == a.cfg.PeerID {
+			go a.runAutoFixLoop(ctx, repoPath, final)
+		}
 	case protocol.ReviewNeedsDecision:
 		a.notifyUI(&protocol.Notification{
 			ID:        newID("notif"),
@@ -790,6 +800,178 @@ func (a *Agent) runSelfReview(ctx context.Context, repoPath string, snap protoco
 			CreatedAt: time.Now().UTC(),
 		})
 	}
+}
+
+// TriggerAutoFix manually starts the auto-fix + re-review loop for a local review report.
+func (a *Agent) TriggerAutoFix(ctx context.Context, reportID string) error {
+	a.mu.RLock()
+	var target *protocol.ReviewReport
+	for i := range a.state.Reviews {
+		if a.state.Reviews[i].ReportID == reportID {
+			cp := a.state.Reviews[i]
+			target = &cp
+			break
+		}
+	}
+	if target == nil {
+		a.mu.RUnlock()
+		return fmt.Errorf("未找到该自检记录")
+	}
+	localPath := a.repoIDToPath[target.RepoID]
+	if localPath == "" {
+		for _, r := range a.cfg.Repos {
+			if r.Name == target.RepoName {
+				localPath = r.Path
+				break
+			}
+		}
+	}
+	a.mu.RUnlock()
+	if localPath == "" {
+		return fmt.Errorf("未找到仓库 %s 的本机路径", target.RepoName)
+	}
+	go a.runAutoFixLoop(ctx, localPath, *target)
+	return nil
+}
+
+// runAutoFixLoop runs up to MaxFixRounds of (AI workspace-write fix -> re-inspect -> AI self-review)
+// until PASS or NEEDS_DECISION, mirroring koklam-pr-bot's closed-loop review/fix workflow.
+func (a *Agent) runAutoFixLoop(ctx context.Context, repoPath string, initial protocol.ReviewReport) {
+	a.mu.RLock()
+	maxRounds := a.cfg.MaxFixRounds
+	runner := a.runner
+	selfID := a.cfg.PeerID
+	selfName := a.cfg.DisplayName
+	a.mu.RUnlock()
+	if maxRounds <= 0 {
+		maxRounds = 3
+	}
+
+	curReport := initial
+	for round := 1; round <= maxRounds; round++ {
+		fixReportID := newID("fix")
+		start := time.Now()
+		prov := runner.ResolvedProvider()
+		a.addLog("🔧 开始自动修复循环 %s (第 %d/%d 轮, %s)...", curReport.RepoName, round, maxRounds, prov)
+
+		running := protocol.ReviewReport{
+			ReportID:    fixReportID,
+			SnapshotID:  curReport.SnapshotID,
+			PeerID:      selfID,
+			DisplayName: selfName,
+			RepoID:      curReport.RepoID,
+			RepoName:    curReport.RepoName,
+			Branch:      curReport.Branch,
+			Status:      protocol.ReviewRunning,
+			Stage:       fmt.Sprintf("自动修复第 %d/%d 轮 (%s)...", round, maxRounds, prov),
+			Summary:     fmt.Sprintf("正在原地修复 %s 的自检问题（第 %d/%d 轮）...", curReport.RepoName, round, maxRounds),
+			Provider:    prov,
+			CreatedAt:   time.Now().UTC(),
+		}
+		_ = a.postJSON(ctx, a.hubURL()+"/api/v1/reviews", running)
+
+		var (
+			lineMu   sync.Mutex
+			live     []string
+			lastPush time.Time
+		)
+		onLine := func(line string) {
+			lineMu.Lock()
+			live = appendLiveLine(live, line, 6)
+			shouldPush := time.Since(lastPush) >= 800*time.Millisecond
+			var snap []string
+			if shouldPush {
+				lastPush = time.Now()
+				snap = append([]string(nil), live...)
+			}
+			lineMu.Unlock()
+			if shouldPush {
+				upd := running
+				upd.LiveLines = snap
+				_ = a.postJSON(ctx, a.hubURL()+"/api/v1/reviews", upd)
+			}
+		}
+
+		_, usedProv, err := runner.AutoFix(ctx, repoPath, curReport, round, maxRounds, onLine)
+		if err != nil {
+			fail := running
+			fail.Status = protocol.ReviewError
+			fail.Stage = fmt.Sprintf("第 %d 轮修复失败", round)
+			fail.Summary = fmt.Sprintf("自动修复失败: %v", err)
+			fail.DurationMs = time.Since(start).Milliseconds()
+			_ = a.postJSON(ctx, a.hubURL()+"/api/v1/reviews", fail)
+			a.addLog("❌ 自动修复第 %d 轮失败: %v", round, err)
+			return
+		}
+
+		// Re-inspect & re-review after local fix
+		running.Stage = fmt.Sprintf("第 %d/%d 轮修复完成，正在复检...", round, maxRounds)
+		_ = a.postJSON(ctx, a.hubURL()+"/api/v1/reviews", running)
+
+		newState, err := gitops.InspectRepo(ctx, repoPath, curReport.RepoID, curReport.RepoName)
+		if err != nil {
+			return
+		}
+		newSnap := protocol.ChangeSnapshot{
+			SnapshotID:    newID("snap"),
+			PeerID:        selfID,
+			DisplayName:   selfName,
+			RepoID:        newState.RepoID,
+			RepoName:      newState.RepoName,
+			Branch:        newState.Branch,
+			BaseCommit:    newState.BaseCommit,
+			HeadCommit:    newState.HeadCommit,
+			IsWIP:         newState.IsDirty,
+			CommitMessage: newState.CommitMessage,
+			ChangedFiles:  newState.ChangedFiles,
+			Diff:          newState.Diff,
+			Fingerprint:   newState.Fingerprint,
+			CreatedAt:     time.Now().UTC(),
+		}
+
+		revRes, revProv, revErr := runner.SelfReview(ctx, repoPath, newSnap, onLine)
+		final := running
+		final.Provider = emptyOrStr(revProv, usedProv)
+		final.DurationMs = time.Since(start).Milliseconds()
+		final.Stage = fmt.Sprintf("第 %d/%d 轮复检完成", round, maxRounds)
+		if revErr != nil {
+			final.Status = protocol.ReviewError
+			final.Summary = fmt.Sprintf("复检失败: %v", revErr)
+			_ = a.postJSON(ctx, a.hubURL()+"/api/v1/reviews", final)
+			return
+		}
+		final.Status = revRes.Status
+		final.Summary = fmt.Sprintf("[修复第%d轮] %s", round, revRes.Summary)
+		final.Findings = revRes.Findings
+		final.FixPrompt = revRes.FixPrompt
+		_ = a.postJSON(ctx, a.hubURL()+"/api/v1/reviews", final)
+
+		if final.Status == protocol.ReviewPass || final.Status == protocol.ReviewWarn {
+			a.addLog("✅ 自动修复闭环通过 %s（共 %d 轮）", curReport.RepoName, round)
+			a.notifyUI(&protocol.Notification{
+				ID:        newID("notif"),
+				Level:     "info",
+				Title:     fmt.Sprintf("✅ 自动修复已通过 [%s]", curReport.RepoName),
+				Subtitle:  fmt.Sprintf("共执行 %d 轮修复复检", round),
+				Body:      revRes.Summary,
+				CreatedAt: time.Now().UTC(),
+			})
+			return
+		}
+		if final.Status == protocol.ReviewNeedsDecision {
+			a.addLog("🤔 自动修复第 %d 轮遇到需拍板事项，已停止循环", round)
+			return
+		}
+		curReport = final
+	}
+	a.addLog("⚠️ 已达到最大自动修复轮次 (%d 轮)，请人工介入处理 %s", maxRounds, curReport.RepoName)
+}
+
+func emptyOrStr(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	return b
 }
 
 func (a *Agent) handleIncomingSnapshot(ctx context.Context, incoming protocol.ChangeSnapshot) {

@@ -282,6 +282,132 @@ func (r *Runner) CheckSemanticConflict(ctx context.Context, repoPath string, inc
 	return &res, usedProv, nil
 }
 
+// AutoFix invokes the developer's local AI CLI in workspace-write mode to fix issues found during self-review.
+func (r *Runner) AutoFix(ctx context.Context, repoPath string, rep protocol.ReviewReport, round, maxRounds int, onLine LineCallback) (string, string, error) {
+	prov := r.ResolvedProvider()
+	if prov == "disabled" || prov == "mock" {
+		return "mock/disabled mode skipped auto-fix", prov, nil
+	}
+
+	var findingsText strings.Builder
+	for i, f := range rep.Findings {
+		fmt.Fprintf(&findingsText, "%d. [%s] %s (%s:%d)\n   原因: %s\n   建议: %s\n",
+			i+1, f.Severity, f.Title, f.File, f.Line, f.Detail, f.Suggestion)
+	}
+
+	prompt := fmt.Sprintf(`你是自动修复 Bot（第 %d/%d 轮，风格参考 KoKLam PR Bot）。
+请在当前本地 Git 仓库（分支 %s）中，针对以下自检发现的问题做精准、最小化修改（不要做无关重构，不要 git push）：
+
+【问题总结】
+%s
+
+【具体问题列表】
+%s
+
+【修复指引】
+%s
+
+修改完成后，请简要总结你修改了哪些文件、如何修复，并确保代码可通过基础编译/语法检查。`,
+		round, maxRounds, rep.Branch, rep.Summary, findingsText.String(), rep.FixPrompt)
+
+	out, err := r.execCLIWrite(ctx, prov, repoPath, prompt, onLine)
+	if err != nil {
+		return "", prov, err
+	}
+	return strings.TrimSpace(out), prov, nil
+}
+
+func (r *Runner) execCLIWrite(ctx context.Context, provider, workDir, prompt string, onLine LineCallback) (string, error) {
+	bin := r.ResolveBinary(provider)
+	if bin == "" {
+		return "", fmt.Errorf("未找到本地 AI CLI: %s", provider)
+	}
+	timeout := r.opts.TimeoutSec
+	if timeout < 300 {
+		timeout = 300
+	}
+	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
+	defer cancel()
+
+	var cmd *exec.Cmd
+	switch provider {
+	case "codex":
+		args := []string{"exec", "--ephemeral", "--skip-git-repo-check", "-s", "workspace-write"}
+		if r.opts.Model != "" {
+			args = append(args, "-m", r.opts.Model)
+		}
+		if r.opts.ReasoningEffort != "" {
+			args = append(args, "-c", "model_reasoning_effort="+r.opts.ReasoningEffort)
+		}
+		args = append(args, "-")
+		cmd = exec.CommandContext(runCtx, bin, args...)
+		cmd.Stdin = strings.NewReader(prompt)
+	case "claude":
+		args := []string{"-p", "--permission-mode", "acceptEdits", "--output-format", "text"}
+		if r.opts.Model != "" {
+			args = append(args, "--model", r.opts.Model)
+		}
+		cmd = exec.CommandContext(runCtx, bin, args...)
+		cmd.Stdin = strings.NewReader(prompt)
+	case "agy":
+		args := []string{"-p", "--mode", "accept-edits", "--output-format", "text", "--disable-slash-commands"}
+		if r.opts.Model != "" {
+			args = append(args, "--model", r.opts.Model)
+		}
+		cmd = exec.CommandContext(runCtx, bin, args...)
+		cmd.Stdin = strings.NewReader(prompt)
+	default:
+		return r.execCLI(ctx, provider, workDir, prompt, onLine)
+	}
+
+	if workDir != "" {
+		cmd.Dir = workDir
+	}
+	cmd.Env = enrichedEnv()
+
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", err
+	}
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		return "", err
+	}
+	if err := cmd.Start(); err != nil {
+		return "", fmt.Errorf("%s 自动修复启动失败: %w", provider, err)
+	}
+
+	var (
+		stdoutBuf bytes.Buffer
+		stderrBuf bytes.Buffer
+		wg        sync.WaitGroup
+	)
+	readStream := func(rc io.Reader, buf *bytes.Buffer) {
+		defer wg.Done()
+		sc := bufio.NewScanner(rc)
+		sc.Buffer(make([]byte, 32*1024), 2*1024*1024)
+		for sc.Scan() {
+			line := sc.Text()
+			buf.WriteString(line)
+			buf.WriteByte('\n')
+			if onLine != nil {
+				if trimmed := strings.TrimSpace(line); trimmed != "" {
+					onLine(trimmed)
+				}
+			}
+		}
+	}
+	wg.Add(2)
+	go readStream(stdoutPipe, &stdoutBuf)
+	go readStream(stderrPipe, &stderrBuf)
+	wg.Wait()
+
+	if err := cmd.Wait(); err != nil {
+		return "", fmt.Errorf("%s 自动修复失败: %w (%s)", provider, err, truncateDiff(strings.TrimSpace(stderrBuf.String()), 300))
+	}
+	return stdoutBuf.String(), nil
+}
+
 func (r *Runner) execWithFallback(ctx context.Context, primary, workDir, prompt string, onLine LineCallback) (string, string, error) {
 	out, err := r.execCLI(ctx, primary, workDir, prompt, onLine)
 	if err == nil {
