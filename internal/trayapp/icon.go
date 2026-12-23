@@ -6,9 +6,10 @@ import (
 	"image/color"
 	"image/png"
 	"math"
+	"sync"
 )
 
-// MascotMood selects which playful yellow smiley expression is shown in the macOS menu bar.
+// MascotMood selects which playful yellow smiley animation is shown in the macOS menu bar.
 type MascotMood int
 
 const (
@@ -18,22 +19,82 @@ const (
 	MoodSleepy
 )
 
+type frameKey struct {
+	mood  MascotMood
+	frame int
+}
+
 var (
-	smileyCache = map[MascotMood][]byte{}
+	frameCacheMu sync.Mutex
+	frameCache   = map[frameKey][]byte{}
 )
 
-// makeSmileyIconPNG returns a crisp 32x32 Retina yellow smiley mascot PNG for the given mood.
-func makeSmileyIconPNG(mood MascotMood) []byte {
-	if cached, ok := smileyCache[mood]; ok {
-		return cached
+// moodFrameCount returns how many animation frames a mood loops over.
+func moodFrameCount(mood MascotMood) int {
+	switch mood {
+	case MoodHappy:
+		// 12 frames (~3.6s open eyes, 1 frame blink)
+		return 13
+	case MoodThinking:
+		return 4
+	case MoodShocked:
+		return 4
+	case MoodSleepy:
+		return 4
+	default:
+		return 1
+	}
+}
+
+// makeSmileyFramePNG returns a cached 32x32 Retina animated frame PNG for (mood, frame).
+func makeSmileyFramePNG(mood MascotMood, frame int) []byte {
+	n := moodFrameCount(mood)
+	if n <= 0 {
+		n = 1
+	}
+	f := frame % n
+	// For MoodHappy, frames 0..11 are identical open-eye frame 0; frame 12 is the blink frame.
+	if mood == MoodHappy && f < 12 {
+		f = 0
 	}
 
+	key := frameKey{mood: mood, frame: f}
+	frameCacheMu.Lock()
+	if cached, ok := frameCache[key]; ok {
+		frameCacheMu.Unlock()
+		return cached
+	}
+	frameCacheMu.Unlock()
+
+	pngBytes := renderSmileyFrame(mood, f)
+
+	frameCacheMu.Lock()
+	frameCache[key] = pngBytes
+	frameCacheMu.Unlock()
+	return pngBytes
+}
+
+func renderSmileyFrame(mood MascotMood, f int) []byte {
 	const size = 32
 	img := image.NewNRGBA(image.Rect(0, 0, size, size))
 
-	cx, cy, radius := 16.0, 16.0, 13.5
+	// Subtle per-frame bob / wiggle offsets
+	ox, oy := 0.0, 0.0
+	switch mood {
+	case MoodThinking:
+		bobs := []float64{0, -1.0, 0, 0.6}
+		oy = bobs[f%4]
+	case MoodShocked:
+		shakes := []float64{-1.1, 1.1, -0.7, 0.7}
+		ox = shakes[f%4]
+	case MoodSleepy:
+		breaths := []float64{0, 0.5, 0.8, 0.5}
+		oy = breaths[f%4]
+	}
 
-	// 1. Sunny yellow face with subtle top-left highlight & warm amber rim
+	cx, cy, radius := 16.0+ox, 16.0+oy, 13.0
+
+	// 1. Sunny yellow face with warm highlight & crisp amber outline
 	for y := 0; y < size; y++ {
 		for x := 0; x < size; x++ {
 			dx := float64(x) + 0.5 - cx
@@ -43,13 +104,11 @@ func makeSmileyIconPNG(mood MascotMood) []byte {
 				continue
 			}
 			alpha := clamp01(radius + 0.6 - d)
-			// Subtle warm gradient from bright lemon top-left to rich gold bottom-right
 			grad := clamp01((dx+dy)/(2*radius)*0.5 + 0.5)
 			r := lerpU8(255, 250, grad)
 			g := lerpU8(232, 192, grad)
 			b := lerpU8(78, 28, grad)
 			if d > radius-1.3 {
-				// Crisp golden-brown outline
 				r, g, b = 204, 132, 12
 			}
 			blendRGBA(img, x, y, color.NRGBA{R: r, G: g, B: b, A: uint8(alpha * 255)})
@@ -61,59 +120,60 @@ func makeSmileyIconPNG(mood MascotMood) []byte {
 
 	switch mood {
 	case MoodHappy:
-		// Rosy cheeks
-		drawFilledCircle(img, 9.2, 18.8, 2.5, blush)
-		drawFilledCircle(img, 22.8, 18.8, 2.5, blush)
-		// Bright eyes
-		drawFilledCircle(img, 11.5, 13.2, 1.85, ink)
-		drawFilledCircle(img, 20.5, 13.2, 1.85, ink)
-		// Tiny eye sparkle
-		drawFilledCircle(img, 11.0, 12.6, 0.65, color.NRGBA{255, 255, 255, 230})
-		drawFilledCircle(img, 20.0, 12.6, 0.65, color.NRGBA{255, 255, 255, 230})
-		// Big cheerful smile arc
-		drawArc(img, 16.0, 16.2, 6.2, 0.22*math.Pi, 0.78*math.Pi, 1.9, ink)
+		drawFilledCircle(img, cx-6.6, cy+2.7, 2.4, blush)
+		drawFilledCircle(img, cx+6.6, cy+2.7, 2.4, blush)
+		if f == 12 {
+			// Cute blink!
+			drawArc(img, cx-4.4, cy-2.3, 2.3, 1.15*math.Pi, 1.85*math.Pi, 1.7, ink)
+			drawArc(img, cx+4.4, cy-2.3, 2.3, 1.15*math.Pi, 1.85*math.Pi, 1.7, ink)
+		} else {
+			drawFilledCircle(img, cx-4.4, cy-2.7, 1.8, ink)
+			drawFilledCircle(img, cx+4.4, cy-2.7, 1.8, ink)
+			drawFilledCircle(img, cx-4.9, cy-3.3, 0.65, color.NRGBA{255, 255, 255, 235})
+			drawFilledCircle(img, cx+3.9, cy-3.3, 0.65, color.NRGBA{255, 255, 255, 235})
+		}
+		drawArc(img, cx, cy+0.3, 6.0, 0.22*math.Pi, 0.78*math.Pi, 1.9, ink)
 
 	case MoodThinking:
-		// Focused eyebrows
-		drawSegment(img, 9.0, 10.2, 13.6, 10.8, 1.5, ink)
-		drawSegment(img, 18.4, 10.6, 23.0, 9.6, 1.5, ink)
-		// Side-glancing eyes
-		drawFilledCircle(img, 12.2, 13.8, 1.75, ink)
-		drawFilledCircle(img, 21.2, 13.8, 1.75, ink)
-		// Thinking flat/slight-curve mouth
-		drawSegment(img, 12.2, 21.0, 19.8, 20.2, 1.8, ink)
+		// Eyes scan left -> center -> right -> center
+		eyeShift := []float64{-1.2, 0.0, 1.2, 0.0}[f%4]
+		drawSegment(img, cx-6.8, cy-5.6, cx-2.4, cy-5.0, 1.5, ink)
+		drawSegment(img, cx+2.4, cy-5.2, cx+6.8, cy-6.2, 1.5, ink)
+		drawFilledCircle(img, cx-4.4+eyeShift, cy-2.1, 1.75, ink)
+		drawFilledCircle(img, cx+4.4+eyeShift, cy-2.1, 1.75, ink)
+		drawSegment(img, cx-3.6, cy+4.8, cx+3.6, cy+4.0, 1.8, ink)
 
 	case MoodShocked:
-		// Wide alarmed eyes (white sclera + dark pupils)
 		white := color.NRGBA{255, 255, 255, 245}
-		drawFilledCircle(img, 11.2, 13.2, 2.8, white)
-		drawFilledCircle(img, 20.8, 13.2, 2.8, white)
-		drawFilledCircle(img, 11.2, 13.4, 1.35, ink)
-		drawFilledCircle(img, 20.8, 13.4, 1.35, ink)
-		// Open "O" mouth
-		drawFilledCircle(img, 16.0, 21.6, 3.0, ink)
-		drawFilledCircle(img, 16.0, 22.4, 1.5, color.NRGBA{235, 92, 92, 255})
-		// Sweat drop on forehead
+		drawFilledCircle(img, cx-4.6, cy-2.6, 2.7, white)
+		drawFilledCircle(img, cx+4.6, cy-2.6, 2.7, white)
+		drawFilledCircle(img, cx-4.6, cy-2.4, 1.3, ink)
+		drawFilledCircle(img, cx+4.6, cy-2.4, 1.3, ink)
+		// Animated O-mouth pulsing
+		mouthR := []float64{2.7, 3.1, 2.9, 2.5}[f%4]
+		drawFilledCircle(img, cx, cy+5.4, mouthR, ink)
+		drawFilledCircle(img, cx, cy+6.1, mouthR*0.48, color.NRGBA{235, 92, 92, 255})
+		// Sliding sweat drop
+		sweatY := cy - 7.5 + float64(f%4)*1.4
 		sweat := color.NRGBA{R: 56, G: 182, B: 255, A: 255}
-		drawFilledCircle(img, 24.5, 9.8, 2.2, sweat)
-		drawSegment(img, 24.5, 6.4, 24.5, 9.5, 1.8, sweat)
+		drawFilledCircle(img, cx+8.6, sweatY+2.0, 2.0, sweat)
+		drawSegment(img, cx+8.6, sweatY-1.0, cx+8.6, sweatY+1.8, 1.6, sweat)
 
 	case MoodSleepy:
-		// Closed sleeping eyes (curved arcs)
-		drawArc(img, 11.3, 13.2, 2.6, 0.15*math.Pi, 0.85*math.Pi, 1.7, ink)
-		drawArc(img, 20.7, 13.2, 2.6, 0.15*math.Pi, 0.85*math.Pi, 1.7, ink)
-		// Soft blush
-		drawFilledCircle(img, 9.2, 18.2, 2.1, blush)
-		drawFilledCircle(img, 22.8, 18.2, 2.1, blush)
-		// Small peaceful mouth
-		drawFilledCircle(img, 16.0, 21.0, 1.6, ink)
+		drawArc(img, cx-4.5, cy-2.6, 2.5, 0.15*math.Pi, 0.85*math.Pi, 1.7, ink)
+		drawArc(img, cx+4.5, cy-2.6, 2.5, 0.15*math.Pi, 0.85*math.Pi, 1.7, ink)
+		drawFilledCircle(img, cx-6.5, cy+2.1, 2.0, blush)
+		drawFilledCircle(img, cx+6.5, cy+2.1, 2.0, blush)
+		// Breathing sleep bubble expanding & shrinking
+		bubbleR := []float64{1.4, 2.1, 2.6, 1.9}[f%4]
+		drawFilledCircle(img, cx+1.6, cy+5.0, 1.3, ink)
+		drawFilledCircle(img, cx+4.2, cy+4.8, bubbleR, color.NRGBA{155, 220, 255, 210})
+		drawFilledCircle(img, cx+3.6, cy+4.2, bubbleR*0.35, color.NRGBA{255, 255, 255, 220})
 	}
 
 	var buf bytes.Buffer
 	_ = png.Encode(&buf, img)
-	out := buf.Bytes()
-	smileyCache[mood] = out
-	return out
+	return buf.Bytes()
 }
 
 func drawFilledCircle(img *image.NRGBA, cx, cy, r float64, c color.NRGBA) {

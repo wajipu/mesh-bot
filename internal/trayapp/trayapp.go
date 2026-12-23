@@ -78,7 +78,7 @@ func Run(ctx context.Context, ag *agent.Agent) error {
 			t.SetTitle(title)
 			t.SetToolTip(tooltip)
 			if moodChanged {
-				_ = t.SetIcon(makeSmileyIconPNG(mood), false)
+				_ = t.SetIcon(makeSmileyFramePNG(mood, 0), false)
 			}
 		}
 		if fly != nil {
@@ -98,7 +98,7 @@ func Run(ctx context.Context, ag *agent.Agent) error {
 
 		t, err := mygo.NewTray(mygo.TrayOptions{
 			ID:              "mesh-bot-status",
-			Icon:            makeSmileyIconPNG(MoodHappy),
+			Icon:            makeSmileyFramePNG(MoodHappy, 0),
 			IconIsTemplate:  false,
 			Title:           " 1",
 			MonospacedTitle: true,
@@ -189,6 +189,41 @@ func Run(ctx context.Context, ag *agent.Agent) error {
 					viewModel.mu.RUnlock()
 					if f != nil && f.IsVisible() && hasRunningTasks(st) {
 						f.Invalidate()
+					}
+				}
+			}
+		}()
+
+		// Animated menu bar mascot loop (like RunCat: blink / eye-scan / sweat / sleep bubble)
+		go func() {
+			frame := 0
+			var prevIcon []byte
+			tk := time.NewTicker(260 * time.Millisecond)
+			defer tk.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-tk.C:
+					viewModel.mu.RLock()
+					st := viewModel.state
+					viewModel.mu.RUnlock()
+					mood := moodForState(st)
+					// Slower cadence for sleepy breathing
+					step := frame
+					if mood == MoodSleepy {
+						step = frame / 2
+					}
+					iconBytes := makeSmileyFramePNG(mood, step)
+					frame++
+					if len(iconBytes) > 0 && (len(prevIcon) == 0 || &iconBytes[0] != &prevIcon[0]) {
+						prevIcon = iconBytes
+						trayMu.Lock()
+						tr := tray
+						trayMu.Unlock()
+						if tr != nil {
+							_ = tr.SetIcon(iconBytes, false)
+						}
 					}
 				}
 			}
