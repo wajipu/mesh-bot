@@ -675,6 +675,19 @@ func (u *appUI) syncIdentityAndIssues() {
 	}
 }
 
+func buildAgentTaskPrompt(card *taskCard) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "请接手云效任务 %s：%s\n", card.issueKey, card.issueTitle)
+	if card.issueURL != "" {
+		fmt.Fprintf(&b, "云效工单：%s\n", card.issueURL)
+	}
+	fmt.Fprintf(&b, "\n请按以下流程执行：\n")
+	fmt.Fprintf(&b, "1. 从最新主干切出以 `feat/%s-` 开头的独立开发分支（分支名必须带 %s 以便 MeshBot 自动归档到该任务卡）；\n", card.issueKey, card.issueKey)
+	fmt.Fprintf(&b, "2. 完成开发并自测通过后提交 commit，调用 `mesh-bot` MCP 的 `mesh_review_local(wait=true)` 触发审查并自动写入工单评论；\n")
+	fmt.Fprintf(&b, "3. 若审查返回 `CHANGES_REQUESTED`，整理修复项给我；若全部 `PASS` 且无跨人冲突，调用 `mesh_create_mr` 向开发分支提 MR 后暂停等待人工合并。\n")
+	return b.String()
+}
+
 func appendUniqueMember(list []string, name string) []string {
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -778,10 +791,28 @@ func (u *appUI) renderKanbanTab(c *ui.Context, th *ui.Theme, st protocol.HubStat
 	}
 
 	// 2. Attach participating peers & recent commits from live Hub peer state
+	//    (auto-matches branch names like feat/UVUN-1901-... as well as explicitly linked repos)
 	for _, p := range st.Peers {
 		for _, pr := range p.Repos {
-			if rc, ok := findRepoCfg(pr.RepoID, pr.RepoName); ok && rc.LinkedIssueKey != "" {
-				tc := getOrCreate("issue:" + rc.LinkedIssueKey)
+			issueKey := yunxiao.ExtractIssueKey(pr.Branch)
+			if issueKey == "" {
+				for _, cm := range pr.RecentCommits {
+					if k := yunxiao.ExtractIssueKey(cm.Message); k != "" {
+						issueKey = k
+						break
+					}
+				}
+			}
+			if issueKey == "" {
+				if rc, ok := findRepoCfg(pr.RepoID, pr.RepoName); ok && rc.LinkedIssueKey != "" {
+					issueKey = rc.LinkedIssueKey
+				}
+			}
+			if issueKey != "" {
+				tc := getOrCreate("issue:" + issueKey)
+				if tc.repoName == "" {
+					tc.repoName = pr.RepoName
+				}
 				if tc.branch == "" {
 					tc.branch = pr.Branch
 				}
@@ -1072,27 +1103,27 @@ func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, do
 		for _, tc := range cards[:maxCards] {
 			card := tc
 			ui.Column(c).FillWidth().Padding(9, 10).Radius(9).Background(cardBg).Border(1, cardBorder).Gap(7).Children(func() {
-				// ── 1. 任务头 (云效工单 / 分支任务) ──
-				ui.Column(c).FillWidth().Gap(3).Children(func() {
+				// ── 1. 任务头 (云效工单 / 分支任务，清爽双行布局，不挤压变形) ──
+				ui.Column(c).FillWidth().Gap(4).Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(4).Children(func() {
+						if card.issueKey != "" {
+							iURL := card.issueURL
+							iKey := card.issueKey
+							box := ui.Box(c).Padding(2, 7).Radius(5).Background(ui.RGBA(175, 82, 222, 0.22)).Children(func() {
+								ui.Text(c, iKey).FontSize(10).Bold().TextColor(ui.Hex("#AF52DE"))
+							})
+							if box.Clicked() && iURL != "" {
+								_ = mygo.Shell.OpenExternal(iURL)
+							}
+						}
 						ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
 							if card.issueKey != "" {
-								iURL := card.issueURL
+								prompt := buildAgentTaskPrompt(card)
 								iKey := card.issueKey
-								box := ui.Box(c).Padding(1, 6).Radius(5).Background(ui.RGBA(175, 82, 222, 0.22)).Children(func() {
-									ui.Text(c, iKey).FontSize(10).Bold().TextColor(ui.Hex("#AF52DE"))
-								})
-								if box.Clicked() && iURL != "" {
-									_ = mygo.Shell.OpenExternal(iURL)
+								if ui.Button(c, "复制给Agent").Clicked() {
+									mygo.Clipboard.WriteText(prompt)
+									u.showToast("已复制 " + iKey + " 开发指令，可直接发给 Agent")
 								}
-							}
-							if card.issueType != "" {
-								u.pill(c, card.issueType, th.Accent, th.Dark)
-							}
-						})
-						ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
-							if card.issueStatus != "" {
-								ui.Text(c, card.issueStatus).FontSize(9.5).TextColor(th.TextMuted)
 							}
 							if card.isLinked && card.issueKey != "" {
 								iKey := card.issueKey
@@ -1103,29 +1134,32 @@ func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, do
 										u.showToast("已取消关联 " + iKey)
 									}
 								}
-							} else if card.rawItem != nil {
-								raw := *card.rawItem
-								if ui.Button(c, "关联").Clicked() {
-									if err := u.ag.LinkIssueToRepo("", raw); err != nil {
-										u.showToast(err.Error())
-									} else {
-										u.showToast("已将 " + raw.SerialNumber + " 关联到监听项目")
-									}
-								}
 							}
 						})
 					})
+
+					if card.issueType != "" || card.issueStatus != "" {
+						var metaParts []string
+						if card.issueType != "" {
+							metaParts = append(metaParts, card.issueType)
+						}
+						if card.issueStatus != "" {
+							metaParts = append(metaParts, card.issueStatus)
+						}
+						ui.Text(c, strings.Join(metaParts, " · ")).FontSize(10).TextColor(th.TextMuted)
+					}
+
 					taskTitle := card.issueTitle
 					if taskTitle == "" {
 						taskTitle = emptyOr(card.repoName, "未命名任务")
 					}
-					ui.Text(c, truncateHead(taskTitle, 38)).FontSize(12).Bold().TextColor(th.Text)
+					ui.Text(c, truncateHead(taskTitle, 44)).FontSize(12).Bold().TextColor(th.Text)
 					if card.repoName != "" {
 						sub := card.repoName
 						if card.branch != "" {
 							sub += " @ " + card.branch
 						}
-						ui.Text(c, truncateHead(sub, 32)).FontSize(9.5).TextColor(th.TextMuted)
+						ui.Text(c, truncateHead(sub, 34)).FontSize(9.5).TextColor(th.TextMuted)
 					}
 				})
 
