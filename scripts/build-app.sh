@@ -6,9 +6,11 @@ APP_NAME="MeshBot.app"
 OUT_DIR="${ROOT_DIR}/dist/${APP_NAME}"
 
 COMMIT_SHA="$(git -C "${ROOT_DIR}" rev-parse --short HEAD 2>/dev/null || echo "dev")"
-LDFLAGS="-X mesh-bot/internal/updater.CommitSHA=${COMMIT_SHA} -X mesh-bot/internal/updater.DefaultRepoDir=${ROOT_DIR}"
+RAW_TAG="$(git -C "${ROOT_DIR}" describe --tags --abbrev=0 2>/dev/null || echo "0.1.0")"
+APP_VERSION="${RAW_TAG#v}"
+LDFLAGS="-X mesh-bot/internal/updater.Version=${APP_VERSION} -X mesh-bot/internal/updater.CommitSHA=${COMMIT_SHA} -X mesh-bot/internal/updater.DefaultRepoDir=${ROOT_DIR}"
 
-echo "Building MeshBot (${COMMIT_SHA}, pure Go + MyGo)..."
+echo "Building MeshBot v${APP_VERSION} (${COMMIT_SHA}, pure Go + MyGo)..."
 cd "${ROOT_DIR}"
 mkdir -p "${OUT_DIR}/Contents/MacOS" "${OUT_DIR}/Contents/Resources"
 go build -ldflags "${LDFLAGS}" -o "${OUT_DIR}/Contents/MacOS/mesh-bot" ./cmd/mesh-bot
@@ -18,7 +20,7 @@ if [ -f "${ROOT_DIR}/assets/AppIcon.icns" ]; then
   cp "${ROOT_DIR}/assets/AppIcon.icns" "${OUT_DIR}/Contents/Resources/AppIcon.icns"
 fi
 
-cat > "${OUT_DIR}/Contents/Info.plist" <<'EOF'
+cat > "${OUT_DIR}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -40,9 +42,9 @@ cat > "${OUT_DIR}/Contents/Info.plist" <<'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>${COMMIT_SHA}</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
