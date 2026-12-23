@@ -26,7 +26,7 @@ type appUI struct {
 
 	mu        sync.RWMutex
 	state     protocol.HubState
-	activeTab int // 0: 总览, 1: 冲突, 2: 自检, 3: 设置
+	activeTab int // 0: 总览, 1: 冲突, 2: 自检, 3: 日志, 4: 设置
 	toastText string
 	toastExp  time.Time
 }
@@ -157,6 +157,26 @@ func Run(ctx context.Context, ag *agent.Agent) error {
 		tray = t
 		trayMu.Unlock()
 
+		// Live 1s ticker only refreshes elapsed timers when Popover is visible and tasks are running
+		go func() {
+			tk := time.NewTicker(1 * time.Second)
+			defer tk.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-tk.C:
+					viewModel.mu.RLock()
+					st := viewModel.state
+					f := viewModel.flyout
+					viewModel.mu.RUnlock()
+					if f != nil && f.IsVisible() && hasRunningTasks(st) {
+						f.Invalidate()
+					}
+				}
+			}
+		}()
+
 		refreshUI(ag.State(), nil)
 	})
 
@@ -265,10 +285,10 @@ func (u *appUI) render(c *ui.Context) {
 		// ── Segmented Navigation ────────────────────────────────
 		conflictTab := "冲突"
 		if activeConflicts > 0 {
-			conflictTab = fmt.Sprintf("冲突 (%d)", activeConflicts)
+			conflictTab = fmt.Sprintf("冲突(%d)", activeConflicts)
 		}
 		ui.Box(c).FillWidth().Padding(0, 16, 10, 16).Children(func() {
-			ui.Segmented(c, &u.activeTab, "总览", conflictTab, "自检", "设置").FillWidth()
+			ui.Segmented(c, &u.activeTab, "总览", conflictTab, "自检", "日志", "设置").FillWidth()
 		})
 
 		ui.Divider(c)
@@ -284,6 +304,8 @@ func (u *appUI) render(c *ui.Context) {
 				case 2:
 					u.renderReviewsTab(c, th, st, cardBg, cardBorder, subtleBg)
 				case 3:
+					u.renderLogsTab(c, th, st, cardBg, cardBorder, subtleBg)
+				case 4:
 					u.renderSettingsTab(c, th, cfg, cardBg, cardBorder)
 				}
 			})
@@ -324,6 +346,47 @@ func (u *appUI) render(c *ui.Context) {
 }
 
 func (u *appUI) renderOverviewTab(c *ui.Context, th *ui.Theme, st protocol.HubState, cfg config.Config, cardBg, cardBorder, subtleBg ui.Color) {
+	// Section 0: Live Running Tasks (yours + teammates' bots)
+	runningReviews, runningConflicts := collectRunningTasks(st)
+	totalRunning := len(runningReviews) + len(runningConflicts)
+	if totalRunning > 0 {
+		u.sectionHeader(c, th, fmt.Sprintf("执行中 (%d)", totalRunning), "", nil)
+		runningBg := th.Accent
+		runningBg.A = 26
+		runningBorder := th.Accent
+		runningBorder.A = 90
+		ui.Column(c).FillWidth().Gap(8).Children(func() {
+			for _, r := range runningReviews {
+				elapsed := int(time.Since(r.CreatedAt).Seconds())
+				if elapsed < 0 {
+					elapsed = 0
+				}
+				stage := emptyOr(r.Stage, "AI 审查中...")
+				ui.Column(c).FillWidth().Padding(10, 12).Radius(10).Background(runningBg).Border(1, runningBorder).Gap(3).Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+						ui.Text(c, fmt.Sprintf("%s 的 Bot · %s", r.DisplayName, r.RepoName)).FontSize(12.5).Bold().TextColor(th.Text)
+						u.pill(c, fmt.Sprintf("已运行 %ds", elapsed), th.Accent, th.Dark)
+					})
+					ui.Text(c, fmt.Sprintf("%s · %s (%s)", r.Branch, stage, r.Provider)).FontSize(11).TextColor(th.TextMuted)
+				})
+			}
+			for _, cp := range runningConflicts {
+				elapsed := int(time.Since(cp.CreatedAt).Seconds())
+				if elapsed < 0 {
+					elapsed = 0
+				}
+				stage := emptyOr(cp.Stage, "跨人冲突检测中...")
+				ui.Column(c).FillWidth().Padding(10, 12).Radius(10).Background(runningBg).Border(1, runningBorder).Gap(3).Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+						ui.Text(c, fmt.Sprintf("%s 护盘 · %s ↔ %s", cp.TargetName, cp.SourceName, cp.TargetName)).FontSize(12.5).Bold().TextColor(th.Text)
+						u.pill(c, fmt.Sprintf("已运行 %ds", elapsed), th.Accent, th.Dark)
+					})
+					ui.Text(c, fmt.Sprintf("%s · %s", cp.RepoName, stage)).FontSize(11).TextColor(th.TextMuted)
+				})
+			}
+		})
+	}
+
 	// Section 1: Online Peers
 	u.sectionHeader(c, th, fmt.Sprintf("内网队友 (%d)", len(st.Peers)), "", nil)
 	if len(st.Peers) == 0 {
@@ -536,22 +599,36 @@ func (u *appUI) renderReviewsTab(c *ui.Context, th *ui.Theme, st protocol.HubSta
 		}
 	}
 
-	// Compact live logs section
-	u.sectionHeader(c, th, fmt.Sprintf("最近运行日志 (%d)", len(st.Logs)), "复制日志", func() {
-		mygo.Clipboard.WriteText(strings.Join(st.Logs, "\n"))
-		u.showToast("已复制全部运行日志")
-	})
-	if len(st.Logs) > 0 {
-		ui.Column(c).FillWidth().Padding(8, 10).Radius(8).Background(subtleBg).Border(1, cardBorder).Gap(3).Children(func() {
-			maxLogs := 10
-			if len(st.Logs) < maxLogs {
-				maxLogs = len(st.Logs)
+}
+
+func (u *appUI) renderLogsTab(c *ui.Context, th *ui.Theme, st protocol.HubState, cardBg, cardBorder, subtleBg ui.Color) {
+	ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+		ui.Text(c, fmt.Sprintf("实时运行日志 (%d)", len(st.Logs))).FontSize(11.5).Bold().TextColor(th.TextMuted)
+		ui.Row(c).Gap(6).Children(func() {
+			if ui.Button(c, "复制").Clicked() {
+				mygo.Clipboard.WriteText(strings.Join(st.Logs, "\n"))
+				u.showToast("已复制全部运行日志")
 			}
-			for _, line := range st.Logs[:maxLogs] {
-				ui.Text(c, line).FontSize(10.5).TextColor(th.TextMuted)
+			if ui.Button(c, "清空").Clicked() {
+				u.ag.ClearLogs()
+				u.showToast("已清空日志")
 			}
 		})
+	})
+
+	if len(st.Logs) == 0 {
+		u.emptyCard(c, th, subtleBg, cardBorder, "暂无运行日志", "队友上下线、commit 自检、护盘对比和飞书回调记录都会实时显示在这里")
+		return
 	}
+	ui.Column(c).FillWidth().Padding(10, 12).Radius(10).Background(cardBg).Border(1, cardBorder).Gap(5).Children(func() {
+		maxLogs := 60
+		if len(st.Logs) < maxLogs {
+			maxLogs = len(st.Logs)
+		}
+		for _, line := range st.Logs[:maxLogs] {
+			ui.Text(c, line).FontSize(11).TextColor(th.TextMuted)
+		}
+	})
 }
 
 func (u *appUI) renderSettingsTab(c *ui.Context, th *ui.Theme, cfg config.Config, cardBg, cardBorder ui.Color) {
@@ -808,6 +885,27 @@ func latestConflictsPerPair(list []protocol.ConflictReport) []protocol.ConflictR
 		}
 	}
 	return out
+}
+
+func collectRunningTasks(st protocol.HubState) ([]protocol.ReviewReport, []protocol.ConflictReport) {
+	var revs []protocol.ReviewReport
+	for _, r := range st.Reviews {
+		if r.Status == protocol.ReviewRunning {
+			revs = append(revs, r)
+		}
+	}
+	var confs []protocol.ConflictReport
+	for _, c := range st.Conflicts {
+		if c.Status == protocol.ConflictRunning {
+			confs = append(confs, c)
+		}
+	}
+	return revs, confs
+}
+
+func hasRunningTasks(st protocol.HubState) bool {
+	revs, confs := collectRunningTasks(st)
+	return len(revs) > 0 || len(confs) > 0
 }
 
 func countEnabledRepos(repos []config.RepoConfig) int {

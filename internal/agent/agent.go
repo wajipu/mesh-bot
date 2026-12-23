@@ -192,6 +192,14 @@ func (a *Agent) SetPaused(paused bool) {
 	a.notifyUI(nil)
 }
 
+// ClearLogs empties the in-memory activity log ring buffer.
+func (a *Agent) ClearLogs() {
+	a.mu.Lock()
+	a.logs = nil
+	a.mu.Unlock()
+	a.notifyUI(nil)
+}
+
 func (a *Agent) addLog(format string, args ...any) {
 	line := fmt.Sprintf("[%s] %s", time.Now().Format("15:04:05"), fmt.Sprintf(format, args...))
 	log.Print(line)
@@ -992,9 +1000,17 @@ func (a *Agent) handleHubEvent(ctx context.Context, evtType protocol.HubEventTyp
 			return
 		}
 		a.mu.Lock()
+		selfID := a.cfg.PeerID
 		upsertReview(&a.state.Reviews, rep)
 		a.state.UpdatedAt = time.Now().UTC()
 		a.mu.Unlock()
+		if rep.PeerID != selfID {
+			if rep.Status == protocol.ReviewRunning {
+				a.addLog("🤖 队友 %s 的 Bot 开始自检 %s @ %s (%s)", rep.DisplayName, rep.RepoName, rep.Branch, rep.Provider)
+			} else {
+				a.addLog("🤖 队友 %s 自检完成 [%s] %s @ %s: %s", rep.DisplayName, rep.Status, rep.RepoName, rep.Branch, rep.Summary)
+			}
+		}
 		if rep.Status != protocol.ReviewRunning {
 			go a.saveHistory()
 		}
@@ -1010,6 +1026,13 @@ func (a *Agent) handleHubEvent(ctx context.Context, evtType protocol.HubEventTyp
 		upsertConflict(&a.state.Conflicts, rep)
 		a.state.UpdatedAt = time.Now().UTC()
 		a.mu.Unlock()
+		if rep.CheckerPeerID != selfID {
+			if rep.Status == protocol.ConflictRunning {
+				a.addLog("🛡️ 队友 %s 的 Bot 正在对比 %s 的改动 (%s)", rep.TargetName, rep.SourceName, rep.RepoName)
+			} else {
+				a.addLog("🛡️ 队友 %s 护盘完成 [%s] %s ↔ %s: %s", rep.TargetName, rep.Status, rep.SourceName, rep.TargetName, rep.Summary)
+			}
+		}
 		if rep.Status != protocol.ConflictRunning {
 			go a.saveHistory()
 		}
