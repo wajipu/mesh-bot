@@ -843,7 +843,7 @@ func (u *appUI) renderYunxiaoPicker(c *ui.Context, th *ui.Theme, cfg config.Conf
 			ui.Text(c, "未查到匹配的云效仓库").FontSize(11).TextColor(th.TextMuted)
 			return
 		}
-		maxShow := 8
+		maxShow := 15
 		if len(repos) < maxShow {
 			maxShow = len(repos)
 		}
@@ -851,16 +851,21 @@ func (u *appUI) renderYunxiaoPicker(c *ui.Context, th *ui.Theme, cfg config.Conf
 			repo := item
 			ui.Row(c).FillWidth().Padding(6, 8).Radius(8).Background(subtleBg).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
 				ui.Column(c).Gap(1).Grow(1).Children(func() {
-					ui.Text(c, repo.Name).FontSize(12).Bold().TextColor(th.Text)
+					ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, repo.Name).FontSize(12).Bold().TextColor(th.Text)
+						if repo.LocalPath != "" {
+							u.pill(c, "本机已有", th.Success, th.Dark)
+						}
+					})
 					sub := repo.PathWithNamespace
 					if repo.LocalPath != "" {
-						sub = "本机已克隆 · " + truncatePath(repo.LocalPath, 26)
+						sub = truncatePath(repo.LocalPath, 34)
 					}
 					ui.Text(c, sub).FontSize(10).TextColor(th.TextMuted)
 				})
 				if repo.LocalPath != "" {
 					if watchedSet[repo.LocalPath] {
-						u.pill(c, "已监听", th.Success, th.Dark)
+						u.pill(c, "已监听", th.Accent, th.Dark)
 					} else if ui.PrimaryButton(c, "监听").Clicked() {
 						go func() {
 							if _, err := u.ag.AddYunxiaoRepo(u.ctx, repo); err != nil {
@@ -870,9 +875,33 @@ func (u *appUI) renderYunxiaoPicker(c *ui.Context, th *ui.Theme, cfg config.Conf
 							}
 						}()
 					}
-				} else if ui.Button(c, "复制SSH").Clicked() {
-					mygo.Clipboard.WriteText(repo.SSHURLToRepo)
-					u.showToast("已复制克隆地址: " + repo.Name)
+				} else {
+					ui.Row(c).Gap(4).Children(func() {
+						if ui.Button(c, "关联目录").Clicked() {
+							go func() {
+								paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+									Title:       "选择 " + repo.Name + " 的本机目录",
+									Directory:   true,
+									Multiple:    false,
+									ButtonLabel: "关联并监听",
+								})
+								if err != nil || len(paths) == 0 {
+									return
+								}
+								linked := repo
+								linked.LocalPath = paths[0]
+								if _, err := u.ag.AddYunxiaoRepo(u.ctx, linked); err != nil {
+									u.showToast("关联失败: " + err.Error())
+								} else {
+									u.showToast("已关联并监听 " + repo.Name)
+								}
+							}()
+						}
+						if ui.Button(c, "SSH").Clicked() {
+							mygo.Clipboard.WriteText(repo.SSHURLToRepo)
+							u.showToast("已复制克隆地址: " + repo.Name)
+						}
+					})
 				}
 			})
 		}

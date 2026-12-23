@@ -30,7 +30,7 @@ func DefaultConfig() Config {
 		for _, sub := range []string{
 			filepath.Join("Documents", "company_project"),
 			filepath.Join("Documents", "project"),
-			filepath.Join("Documents", "projects"),
+			"Documents",
 			"projects",
 			"code",
 			"workspace",
@@ -178,14 +178,18 @@ func (c *Client) ListRepositories(ctx context.Context, search string, perPage in
 		return nil, fmt.Errorf("解析云效仓库列表失败: %w", err)
 	}
 
-	// Match local cloned paths
+	// Match local cloned paths and prioritize already-cloned local repos first
 	localIndex := scanLocalRemotes(c.cfg.ScanRoots)
+	var matched, unmatched []Repository
 	for i := range repos {
 		if p, ok := matchRepoLocalPath(repos[i], localIndex); ok {
 			repos[i].LocalPath = p
+			matched = append(matched, repos[i])
+		} else {
+			unmatched = append(unmatched, repos[i])
 		}
 	}
-	return repos, nil
+	return append(matched, unmatched...), nil
 }
 
 // ListBranches queries the most recently updated branches of a Yunxiao repository.
@@ -291,36 +295,51 @@ func (c *Client) run(ctx context.Context, args ...string) ([]byte, error) {
 	return raw, nil
 }
 
-// scanLocalRemotes walks up to depth 2 under scanRoots and maps normalized origin URL -> local path.
+// scanLocalRemotes walks up to depth 3 under scanRoots and maps normalized origin URL -> local path.
 func scanLocalRemotes(roots []string) map[string]string {
 	index := make(map[string]string)
+	visited := make(map[string]bool)
 	for _, root := range roots {
-		entries, err := os.ReadDir(root)
-		if err != nil {
-			continue
-		}
-		for _, e := range entries {
-			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
-				continue
-			}
-			p1 := filepath.Join(root, e.Name())
-			if addIfGitRepo(p1, index) {
-				continue
-			}
-			// Depth 2 (e.g. company_project/2026_project/zservice)
-			subEntries, err := os.ReadDir(p1)
-			if err != nil {
-				continue
-			}
-			for _, se := range subEntries {
-				if !se.IsDir() || strings.HasPrefix(se.Name(), ".") {
-					continue
-				}
-				addIfGitRepo(filepath.Join(p1, se.Name()), index)
-			}
-		}
+		walkForGitRepos(root, 0, 3, visited, index)
 	}
 	return index
+}
+
+var skipScanDirs = map[string]bool{
+	"node_modules": true,
+	"vendor":       true,
+	"build":        true,
+	"dist":         true,
+	"Pods":         true,
+	"target":       true,
+	"DerivedData":  true,
+}
+
+func walkForGitRepos(dir string, depth, maxDepth int, visited map[string]bool, index map[string]string) {
+	if depth > maxDepth || visited[dir] {
+		return
+	}
+	visited[dir] = true
+	if depth > 0 && addIfGitRepo(dir, index) {
+		return
+	}
+	if depth == maxDepth {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if strings.HasPrefix(name, ".") || skipScanDirs[name] || strings.HasSuffix(name, ".app") || strings.HasSuffix(name, ".git") {
+			continue
+		}
+		walkForGitRepos(filepath.Join(dir, name), depth+1, maxDepth, visited, index)
+	}
 }
 
 func addIfGitRepo(dir string, index map[string]string) bool {
