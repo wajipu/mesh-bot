@@ -223,7 +223,7 @@ func runInit(args []string) {
 func runImportKoklam(args []string) {
 	fs := flag.NewFlagSet("import-koklam", flag.ExitOnError)
 	cfgPath := fs.String("config", config.DefaultPath(), "配置文件路径")
-	withRepos := fs.Bool("with-repos", true, "同时导入 local_repo_map 中的本地仓库")
+	withRepos := fs.Bool("with-repos", false, "可选：同时导入 local_repo_map 中的本地仓库（默认 false，推荐按需单独添加项目）")
 	_ = fs.Parse(args)
 
 	cfg, err := config.Load(*cfgPath)

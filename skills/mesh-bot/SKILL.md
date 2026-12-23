@@ -52,9 +52,26 @@ mesh-bot hub --listen :19810
 mesh-bot daemon --name Charlie --hub http://<Hub内网IP>:19810 --repo /path/to/repo
 ```
 
-## 4. 核心处理配置（`~/.mesh-bot/config.json`）
+## 4. 按项目精准监听与处理配置（`~/.mesh-bot/config.json`）
 
-| 字段 | 默认值 | 说明 |
+MeshBot **不会扫描系统里的所有仓库**，只监听 `repos` 中显式加入且 `enabled: true` 的项目。每个项目既可在状态栏 **📁 监听项目** 里单独勾选启用/停用，也可在配置中按项目单独覆盖策略，或在项目根目录放 `.mesh-bot.json` 由团队共享过滤规则：
+
+```json
+{
+  "repos": [
+    {
+      "path": "/path/to/project-a",
+      "name": "project-a",
+      "enabled": true,
+      "auto_self_review": true,
+      "auto_guard_check": true,
+      "ignore_branch_prefixes": ["release/", "tmp/"]
+    }
+  ]
+}
+```
+
+| 全局字段 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `ai_cli` | `"auto"` | `auto` / `codex` / `claude` / `agy` / `pi` / `opencode` / `gemini` / `mock` / `disabled` 或 `custom_agents` 键名 |
 | `fallback_agent` | `""` | 主 AI CLI 失败或超时时自动降级切换的备用 CLI |

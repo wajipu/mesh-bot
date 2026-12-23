@@ -376,14 +376,14 @@ func buildMenu(ctx context.Context, ag *agent.Agent, st protocol.HubState) *mygo
 
 	items = append(items, mygo.Separator())
 
-	// 5. Watched Repos Management
+	// 5. Watched Repos Management (only explicitly configured projects are monitored)
 	var repoSub []*mygo.MenuItem
 	repoSub = append(repoSub, &mygo.MenuItem{
-		Label: "➕ 添加本地 Git 仓库...",
+		Label: "➕ 添加本地 Git 项目...",
 		Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
 			go func() {
 				paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-					Title:       "选择要监听的 Git 仓库目录",
+					Title:       "选择要监听的 Git 项目目录",
 					Directory:   true,
 					Multiple:    false,
 					ButtonLabel: "添加监听",
@@ -392,25 +392,50 @@ func buildMenu(ctx context.Context, ag *agent.Agent, st protocol.HubState) *mygo
 					return
 				}
 				if _, err := ag.AddRepo(ctx, paths[0], true); err != nil {
-					mygo.Dialog.Error("添加仓库失败", err.Error())
+					mygo.Dialog.Error("添加项目失败", err.Error())
 				}
 			}()
 		},
 	})
+	enabledRepos := 0
 	if len(cfg.Repos) > 0 {
 		repoSub = append(repoSub, mygo.Separator())
 		for _, r := range cfg.Repos {
 			rc := r
+			isOn := rc.IsEnabled()
+			if isOn {
+				enabledRepos++
+			}
+			badge := "已停用"
+			badgeColor := "#8E8E93"
+			if isOn {
+				badge = "监听中"
+				badgeColor = "#34C759"
+			}
 			repoSub = append(repoSub, &mygo.MenuItem{
-				Label:    fmt.Sprintf("📦 %s", emptyOr(rc.Name, rc.Path)),
-				Subtitle: rc.Path,
+				Label:          fmt.Sprintf("📦 %s", emptyOr(rc.Name, rc.Path)),
+				Subtitle:       rc.Path,
+				Badge:          badge,
+				BadgeShape:     mygo.BadgeShapePill,
+				BadgeColor:     badgeColor,
+				BadgeTextColor: "#FFFFFF",
 				Submenu: []*mygo.MenuItem{
+					{
+						Label:    "启用该项目监听",
+						Type:     mygo.MenuItemCheckbox,
+						Checked:  isOn,
+						KeepOpen: true,
+						Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+							ag.ToggleRepoEnabled(rc.Path)
+						},
+					},
 					{
 						Label: "🔍 立即扫描并自检",
 						Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
 							go ag.ScanAndPublishRepo(ctx, rc, true)
 						},
 					},
+					mygo.Separator(),
 					{
 						Label: "🗑 移除监听",
 						Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
@@ -540,7 +565,7 @@ func buildMenu(ctx context.Context, ag *agent.Agent, st protocol.HubState) *mygo
 			Submenu: policySub,
 		},
 		&mygo.MenuItem{
-			Label:   fmt.Sprintf("📁 监听仓库 (%d)", len(cfg.Repos)),
+			Label:   fmt.Sprintf("📁 监听项目 (%d/%d)", enabledRepos, len(cfg.Repos)),
 			Submenu: repoSub,
 		},
 		&mygo.MenuItem{
@@ -552,11 +577,11 @@ func buildMenu(ctx context.Context, ag *agent.Agent, st protocol.HubState) *mygo
 			Submenu: logSub,
 		},
 		&mygo.MenuItem{
-			Label: "📥 从 koklam-pr-bot 导入 AI 配置与仓库",
+			Label: "📥 复用 koklam-pr-bot 的 AI 参数配置",
 			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
 				go func() {
-					if _, err := ag.ImportFromKoklam(ctx, true); err != nil {
-						mygo.Dialog.Error("导入 koklam-pr-bot 配置失败", err.Error())
+					if _, err := ag.ImportFromKoklam(ctx, false); err != nil {
+						mygo.Dialog.Error("读取 koklam-pr-bot 配置失败", err.Error())
 					}
 				}()
 			},

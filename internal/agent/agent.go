@@ -264,9 +264,19 @@ func (a *Agent) AddRepo(ctx context.Context, repoPath string, installHook bool) 
 		}
 	}
 	rc := config.RepoConfig{
-		Path:   absPath,
-		RepoID: repoID,
-		Name:   repoName,
+		Path:    absPath,
+		RepoID:  repoID,
+		Name:    repoName,
+		Enabled: config.BoolPtr(true),
+	}
+	if pc := config.LoadProjectFileConfig(absPath); pc != nil {
+		if pc.RepoID != "" {
+			rc.RepoID = pc.RepoID
+			repoID = pc.RepoID
+		}
+		if pc.Name != "" {
+			rc.Name = pc.Name
+		}
 	}
 	a.cfg.Repos = append(a.cfg.Repos, rc)
 	a.repoIDToPath[repoID] = absPath
@@ -286,6 +296,36 @@ func (a *Agent) AddRepo(ctx context.Context, repoPath string, installHook bool) 
 	go a.sendHeartbeat(ctx)
 	go a.ScanAndPublishRepo(ctx, rc, true)
 	return &rc, nil
+}
+
+// ToggleRepoEnabled toggles active monitoring for a single project without removing it.
+func (a *Agent) ToggleRepoEnabled(repoPath string) {
+	a.mu.Lock()
+	var name string
+	var nowEnabled bool
+	for i := range a.cfg.Repos {
+		if a.cfg.Repos[i].Path == repoPath {
+			nowEnabled = !a.cfg.Repos[i].IsEnabled()
+			a.cfg.Repos[i].Enabled = config.BoolPtr(nowEnabled)
+			name = a.cfg.Repos[i].Name
+			break
+		}
+	}
+	cfgCopy := *a.cfg
+	cfgPath := a.cfgPath
+	a.mu.Unlock()
+
+	if cfgPath != "" {
+		_ = config.Save(cfgPath, &cfgCopy)
+	}
+	a.refreshRepoIndex(context.Background())
+	if nowEnabled {
+		a.addLog("▶️ 已启用项目监听: %s", name)
+	} else {
+		a.addLog("⏸ 已停用项目监听: %s", name)
+	}
+	go a.sendHeartbeat(context.Background())
+	a.notifyUI(nil)
 }
 
 // RemoveRepo removes a watched repository by path.
@@ -370,6 +410,9 @@ func (a *Agent) TriggerAllReviews(ctx context.Context) {
 
 	a.addLog("手动触发全量自检与跨人冲突检测（%d 个仓库）", len(repos))
 	for _, r := range repos {
+		if !r.IsEnabled() {
+			continue
+		}
 		go a.ScanAndPublishRepo(ctx, r, true)
 	}
 }
@@ -392,6 +435,10 @@ func (a *Agent) TriggerCheckAll(ctx context.Context) error {
 // ScanAndPublishRepo inspects a local repo, publishes its ChangeSnapshot to Hub, runs
 // local self-review (Developer A's Bot), and runs offline fallback conflict checks if needed.
 func (a *Agent) ScanAndPublishRepo(ctx context.Context, rc config.RepoConfig, force bool) {
+	if !rc.IsEnabled() && !force {
+		return
+	}
+
 	a.mu.RLock()
 	paused := a.cfg.Paused
 	ignoreBranches := append([]string(nil), a.cfg.IgnoreBranchPrefixes...)
@@ -401,6 +448,20 @@ func (a *Agent) ScanAndPublishRepo(ctx context.Context, rc config.RepoConfig, fo
 	a.mu.RUnlock()
 	if paused && !force {
 		return
+	}
+
+	// Merge per-project config overrides and optional <repo>/.mesh-bot.json
+	if rc.AutoSelfReview != nil {
+		autoSelfReview = *rc.AutoSelfReview
+	}
+	ignoreBranches = append(ignoreBranches, rc.IgnoreBranchPrefixes...)
+	ignoreGlobs = append(ignoreGlobs, rc.IgnoreFileGlobs...)
+	if pc := config.LoadProjectFileConfig(rc.Path); pc != nil {
+		ignoreBranches = append(ignoreBranches, pc.IgnoreBranchPrefixes...)
+		ignoreGlobs = append(ignoreGlobs, pc.IgnoreFileGlobs...)
+		if pc.RepoID != "" && rc.RepoID == "" {
+			rc.RepoID = pc.RepoID
+		}
 	}
 
 	state, err := gitops.InspectRepo(ctx, rc.Path, rc.RepoID, rc.Name)
@@ -570,8 +631,27 @@ func (a *Agent) handleIncomingSnapshot(ctx context.Context, incoming protocol.Ch
 	runner := a.runner
 	autoGuard := a.cfg.AutoGuardCheck
 	autoSemantic := a.cfg.AutoSemanticCheck
+	var matchedRepo *config.RepoConfig
+	for i := range a.cfg.Repos {
+		if a.cfg.Repos[i].Path == localPath {
+			r := a.cfg.Repos[i]
+			matchedRepo = &r
+			break
+		}
+	}
 	a.mu.RUnlock()
 
+	if matchedRepo != nil {
+		if !matchedRepo.IsEnabled() {
+			return
+		}
+		if matchedRepo.AutoGuardCheck != nil {
+			autoGuard = *matchedRepo.AutoGuardCheck
+		}
+		if matchedRepo.AutoSemanticCheck != nil {
+			autoSemantic = *matchedRepo.AutoSemanticCheck
+		}
+	}
 	if !autoGuard || incoming.PeerID == selfID || !ok || localPath == "" {
 		return
 	}
@@ -728,12 +808,22 @@ func (a *Agent) watchLoop(ctx context.Context) {
 		case <-ticker.C:
 			a.sendHeartbeat(ctx)
 			a.mu.RLock()
-			enableWIP := a.cfg.EnableWIPWatch && !a.cfg.Paused
+			paused := a.cfg.Paused
+			globalWIP := a.cfg.EnableWIPWatch
 			repos := append([]config.RepoConfig(nil), a.cfg.Repos...)
 			a.mu.RUnlock()
-			if enableWIP {
+			if !paused {
 				for _, r := range repos {
-					a.ScanAndPublishRepo(ctx, r, false)
+					if !r.IsEnabled() {
+						continue
+					}
+					wipOn := globalWIP
+					if r.EnableWIPWatch != nil {
+						wipOn = *r.EnableWIPWatch
+					}
+					if wipOn {
+						a.ScanAndPublishRepo(ctx, r, false)
+					}
 				}
 			}
 		}
@@ -889,9 +979,13 @@ func (a *Agent) handleHubEvent(ctx context.Context, evtType protocol.HubEventTyp
 func (a *Agent) refreshRepoIndex(ctx context.Context) {
 	a.mu.Lock()
 	repos := append([]config.RepoConfig(nil), a.cfg.Repos...)
+	a.repoIDToPath = make(map[string]string)
 	a.mu.Unlock()
 
 	for _, r := range repos {
+		if !r.IsEnabled() {
+			continue
+		}
 		repoID, _, err := gitops.DetectRepoID(ctx, r.Path)
 		if err == nil {
 			a.mu.Lock()
@@ -913,6 +1007,9 @@ func (a *Agent) sendHeartbeat(ctx context.Context) {
 	hostname, _ := os.Hostname()
 	summaries := make([]protocol.RepoSummary, 0, len(cfg.Repos))
 	for _, r := range cfg.Repos {
+		if !r.IsEnabled() {
+			continue
+		}
 		st, err := gitops.InspectRepo(ctx, r.Path, r.RepoID, r.Name)
 		if err != nil {
 			continue

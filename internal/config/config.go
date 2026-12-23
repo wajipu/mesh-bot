@@ -9,12 +9,52 @@ import (
 	"path/filepath"
 )
 
-// RepoConfig represents a local git repository monitored by the agent.
+// RepoConfig represents a specific local git repository explicitly opted in for monitoring.
+// Optional pointer fields override the global policy for this project only.
 type RepoConfig struct {
-	Path   string `json:"path"`
-	RepoID string `json:"repo_id,omitempty"` // Auto-derived if empty
-	Name   string `json:"name,omitempty"`    // Auto-derived from dir name if empty
+	Path                 string   `json:"path"`
+	RepoID               string   `json:"repo_id,omitempty"` // Auto-derived if empty
+	Name                 string   `json:"name,omitempty"`    // Auto-derived from dir name if empty
+	Enabled              *bool    `json:"enabled,omitempty"` // nil means true
+	AutoSelfReview       *bool    `json:"auto_self_review,omitempty"`
+	AutoGuardCheck       *bool    `json:"auto_guard_check,omitempty"`
+	AutoSemanticCheck    *bool    `json:"auto_semantic_check,omitempty"`
+	EnableWIPWatch       *bool    `json:"enable_wip_watch,omitempty"`
+	IgnoreBranchPrefixes []string `json:"ignore_branch_prefixes,omitempty"`
+	IgnoreFileGlobs      []string `json:"ignore_file_globs,omitempty"`
 }
+
+// IsEnabled reports whether this repo is actively monitored (defaults to true).
+func (r RepoConfig) IsEnabled() bool {
+	if r.Enabled == nil {
+		return true
+	}
+	return *r.Enabled
+}
+
+// ProjectFileConfig is an optional repo-root `.mesh-bot.json` shared by the team.
+type ProjectFileConfig struct {
+	RepoID               string   `json:"repo_id,omitempty"`
+	Name                 string   `json:"name,omitempty"`
+	IgnoreBranchPrefixes []string `json:"ignore_branch_prefixes,omitempty"`
+	IgnoreFileGlobs      []string `json:"ignore_file_globs,omitempty"`
+}
+
+// LoadProjectFileConfig loads optional `<repoPath>/.mesh-bot.json` if present.
+func LoadProjectFileConfig(repoPath string) *ProjectFileConfig {
+	data, err := os.ReadFile(filepath.Join(repoPath, ".mesh-bot.json"))
+	if err != nil {
+		return nil
+	}
+	var pc ProjectFileConfig
+	if err := json.Unmarshal(data, &pc); err != nil {
+		return nil
+	}
+	return &pc
+}
+
+// BoolPtr returns a pointer to b.
+func BoolPtr(b bool) *bool { return &b }
 
 // CustomAgentConfig allows plugging any custom local CLI/script as a review or conflict agent.
 type CustomAgentConfig struct {
