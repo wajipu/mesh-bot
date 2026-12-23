@@ -326,38 +326,47 @@ type IssueStageEvent struct {
 // SendTaskTopicRoot creates a clean Feishu Topic (post/text root + immediate thread starter)
 // so Feishu renders it in the native Topic box style: task title on top, AI & teammate replies underneath.
 func (c *FeishuClient) SendTaskTopicRoot(ctx context.Context, ev IssueStageEvent) (string, error) {
-	var b strings.Builder
-	fmt.Fprintf(&b, "**%s · %s**", ev.SerialNumber, ev.Subject)
+	title := fmt.Sprintf("%s %s", ev.SerialNumber, ev.Subject)
+	var bodyLines []string
+	var meta []string
 	if ev.Assignee != "" {
-		fmt.Fprintf(&b, "\n负责人：%s", ev.Assignee)
+		meta = append(meta, "负责人："+ev.Assignee)
 	}
 	if ev.RepoName != "" {
 		if ev.Branch != "" {
-			fmt.Fprintf(&b, " · 代码仓：`%s @ %s`", ev.RepoName, ev.Branch)
+			meta = append(meta, fmt.Sprintf("代码仓：%s @ %s", ev.RepoName, ev.Branch))
 		} else {
-			fmt.Fprintf(&b, " · 代码仓：`%s`", ev.RepoName)
+			meta = append(meta, "代码仓："+ev.RepoName)
 		}
 	}
+	if len(meta) > 0 {
+		bodyLines = append(bodyLines, strings.Join(meta, " · "))
+	}
 	if strings.TrimSpace(ev.WebURL) != "" {
-		fmt.Fprintf(&b, "\n云效工单：%s", strings.TrimSpace(ev.WebURL))
+		bodyLines = append(bodyLines, "云效工单："+strings.TrimSpace(ev.WebURL))
+	}
+	bodyText := strings.Join(bodyLines, "\n")
+	mdForCLI := fmt.Sprintf("**%s**", title)
+	if bodyText != "" {
+		mdForCLI += "\n" + bodyText
 	}
 
-	rootID, err := c.sendTopicPostReturningID(ctx, fmt.Sprintf("%s %s", ev.SerialNumber, ev.Subject), b.String())
+	rootID, err := c.sendTopicPostReturningID(ctx, title, bodyText, mdForCLI)
 	if err != nil {
 		return "", err
 	}
 	// Immediately post a 1-line thread starter so Feishu renders it as an active Topic Thread right away
 	if rootID != "" {
-		starter := fmt.Sprintf("话题已开启，AI 审查、阻塞同步、MR 进度及相关人员讨论请直接在此回复。")
+		starter := "话题已开启，AI 审查、阻塞同步、MR 进度及相关人员讨论请直接在此回复。"
 		_ = c.ReplyInThread(ctx, rootID, starter)
 	}
 	return rootID, nil
 }
 
-func (c *FeishuClient) sendTopicPostReturningID(ctx context.Context, title, markdown string) (string, error) {
+func (c *FeishuClient) sendTopicPostReturningID(ctx context.Context, title, bodyText, mdForCLI string) (string, error) {
 	chatID := strings.TrimSpace(c.cfg.ChatID)
 	if chatID != "" && (c.cfg.UseLarkCLI || !c.IsAppMode()) && resolveLarkCLIBin() != "" {
-		if id, err := c.sendPostViaLarkCLI(ctx, chatID, markdown); err == nil && id != "" {
+		if id, err := c.sendPostViaLarkCLI(ctx, chatID, mdForCLI); err == nil && id != "" {
 			return id, nil
 		}
 	}
@@ -367,7 +376,7 @@ func (c *FeishuClient) sendTopicPostReturningID(ctx context.Context, title, mark
 				"title": title,
 				"content": [][]map[string]any{
 					{
-						{"tag": "text", "text": strings.ReplaceAll(markdown, "**", "")},
+						{"tag": "text", "text": bodyText},
 					},
 				},
 			},
@@ -393,7 +402,7 @@ func (c *FeishuClient) sendTopicPostReturningID(ctx context.Context, title, mark
 		}
 		return "", nil
 	}
-	return "", c.sendViaWebhook(ctx, "📌 "+title, "indigo", markdown)
+	return "", c.sendViaWebhook(ctx, "📌 "+title, "indigo", bodyText)
 }
 
 func (c *FeishuClient) sendPostViaLarkCLI(ctx context.Context, chatID, markdown string) (string, error) {
@@ -511,7 +520,8 @@ func (c *FeishuClient) ReplyInThread(ctx context.Context, rootMessageID, markdow
 		}
 	}
 	if c.sdkClient != nil {
-		textBody, _ := json.Marshal(map[string]string{"text": markdown})
+		plain := strings.ReplaceAll(strings.ReplaceAll(markdown, "**", ""), "`", "")
+		textBody, _ := json.Marshal(map[string]string{"text": plain})
 		replyInThread := true
 		req := larkim.NewReplyMessageReqBuilder().
 			MessageId(rootMessageID).
