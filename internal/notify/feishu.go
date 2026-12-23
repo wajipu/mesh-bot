@@ -355,19 +355,33 @@ func (c *FeishuClient) SendConflictCard(ctx context.Context, rep protocol.Confli
 	fmt.Fprintf(&b, "**结论**：%s\n", rep.Summary)
 
 	if len(rep.TextConflicts) > 0 {
-		b.WriteString("\n**L1 文本冲突文件：**\n")
-		for _, tc := range rep.TextConflicts {
-			fmt.Fprintf(&b, "- `%s`：%s\n", tc.File, tc.Reason)
+		fmt.Fprintf(&b, "\n**L1 文本冲突文件（共 %d 个）：**\n", len(rep.TextConflicts))
+		limit := 6
+		if len(rep.TextConflicts) < limit {
+			limit = len(rep.TextConflicts)
+		}
+		for _, tc := range rep.TextConflicts[:limit] {
+			fmt.Fprintf(&b, "- `%s`\n", tc.File)
+		}
+		if len(rep.TextConflicts) > limit {
+			fmt.Fprintf(&b, "- *… 另有 %d 个冲突文件（在 MeshBot 状态栏查看完整列表）*\n", len(rep.TextConflicts)-limit)
 		}
 	}
 	if len(rep.SemanticConflicts) > 0 {
-		b.WriteString("\n**L2 语义/接口影响：**\n")
-		for _, sc := range rep.SemanticConflicts {
-			fmt.Fprintf(&b, "- **[%s] %s**：%s\n", sc.Severity, sc.Title, sc.Detail)
+		fmt.Fprintf(&b, "\n**L2 语义/接口影响（共 %d 项）：**\n", len(rep.SemanticConflicts))
+		limit := 4
+		if len(rep.SemanticConflicts) < limit {
+			limit = len(rep.SemanticConflicts)
+		}
+		for _, sc := range rep.SemanticConflicts[:limit] {
+			fmt.Fprintf(&b, "- **[%s] %s**：%s\n", sc.Severity, sc.Title, truncateRunes(sc.Detail, 90))
+		}
+		if len(rep.SemanticConflicts) > limit {
+			fmt.Fprintf(&b, "- *… 另有 %d 项语义影响*\n", len(rep.SemanticConflicts)-limit)
 		}
 	}
 	if rep.FixPrompt != "" {
-		fmt.Fprintf(&b, "\n**建议协同/修复方向：**\n> %s\n", rep.FixPrompt)
+		fmt.Fprintf(&b, "\n**建议协同方向：**\n> %s\n", truncateRunes(rep.FixPrompt, 200))
 	}
 
 	title := fmt.Sprintf("⚠️ 跨人代码冲突：%s ↔ %s", rep.SourceName, rep.TargetName)
@@ -657,4 +671,13 @@ func GenFeishuSign(secret, timestamp string) string {
 	stringToSign := timestamp + "\n" + secret
 	mac := hmac.New(sha256.New, []byte(stringToSign))
 	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func truncateRunes(s string, max int) string {
+	s = strings.TrimSpace(strings.ReplaceAll(s, "\n", " "))
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "…"
 }
