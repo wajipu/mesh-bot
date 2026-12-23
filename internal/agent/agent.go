@@ -963,7 +963,27 @@ func (a *Agent) handleHubEvent(ctx context.Context, evtType protocol.HubEventTyp
 		go a.handleIncomingSnapshot(ctx, snap)
 
 	case protocol.EventRecheckRequest:
+		a.mu.RLock()
+		enabledCount := 0
+		for _, r := range a.cfg.Repos {
+			if r.IsEnabled() {
+				enabledCount++
+			}
+		}
+		a.mu.RUnlock()
 		a.addLog("🔄 收到 Hub/飞书触发的全员重新检测指令，正在重新扫描本地项目...")
+		body := fmt.Sprintf("正在重新扫描 %d 个监听项目并对比队友改动...", enabledCount)
+		if enabledCount == 0 {
+			body = "当前尚未添加监听项目，请点击顶部状态栏「📁 监听项目」添加 Git 项目"
+		}
+		a.notifyUI(&protocol.Notification{
+			ID:        newID("notif"),
+			Level:     "info",
+			Title:     "🔄 收到飞书全员重检指令",
+			Subtitle:  "MeshBot",
+			Body:      body,
+			CreatedAt: time.Now().UTC(),
+		})
 		go a.TriggerAllReviews(ctx)
 
 	case protocol.EventReviewReport:

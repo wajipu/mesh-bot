@@ -43,5 +43,9 @@ cat > "${OUT_DIR}/Contents/Info.plist" <<'EOF'
 </plist>
 EOF
 
+if command -v codesign >/dev/null 2>&1; then
+  codesign --force --deep --sign - "${OUT_DIR}" >/dev/null 2>&1 || true
+fi
+
 echo "Built: ${OUT_DIR}"
 echo "Run with: open \"${OUT_DIR}\""

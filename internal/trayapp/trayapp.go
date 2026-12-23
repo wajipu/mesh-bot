@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -40,13 +42,7 @@ func Run(ctx context.Context, ag *agent.Agent) error {
 		t.SetMenu(buildMenu(ctx, ag, st))
 
 		if notif != nil {
-			n := mygo.NewNotification(mygo.NotificationOptions{
-				ID:       notif.ID,
-				Title:    notif.Title,
-				Subtitle: notif.Subtitle,
-				Body:     notif.Body,
-			})
-			_ = n.Show()
+			go sendDesktopNotification(notif)
 		}
 	}
 
@@ -79,6 +75,23 @@ func Run(ctx context.Context, ag *agent.Agent) error {
 	})
 
 	return mygo.App.Run()
+}
+
+func sendDesktopNotification(notif *protocol.Notification) {
+	n := mygo.NewNotification(mygo.NotificationOptions{
+		ID:       notif.ID,
+		Title:    notif.Title,
+		Subtitle: notif.Subtitle,
+		Body:     notif.Body,
+	})
+	if err := n.Show(); err != nil {
+		log.Printf("[trayapp] native notification failed (%v), falling back to osascript", err)
+		if runtime.GOOS == "darwin" {
+			script := fmt.Sprintf(`display notification %q with title %q subtitle %q sound name "Glass"`,
+				notif.Body, notif.Title, notif.Subtitle)
+			_ = exec.Command("osascript", "-e", script).Run()
+		}
+	}
 }
 
 func buildTrayBadge(st protocol.HubState) (string, string) {
@@ -537,6 +550,17 @@ func buildMenu(ctx context.Context, ag *agent.Agent, st protocol.HubState) *mygo
 			KeepOpen: true,
 			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
 				ag.UpdatePolicy(func(c *config.Config) { c.Feishu.Enabled = !c.Feishu.Enabled })
+			},
+		},
+		{
+			Label: "🔔 测试本机桌面通知",
+			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+				go sendDesktopNotification(&protocol.Notification{
+					ID:       "test-local",
+					Title:    "🔔 MeshBot 本机提醒正常",
+					Subtitle: "状态栏通知测试",
+					Body:     "单人自检与跨人冲突提醒都会在这里弹出",
+				})
 			},
 		},
 		{
