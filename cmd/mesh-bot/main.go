@@ -17,6 +17,7 @@ import (
 
 	"mesh-bot/internal/agent"
 	"mesh-bot/internal/config"
+	"mesh-bot/internal/discovery"
 	"mesh-bot/internal/hub"
 	"mesh-bot/internal/mcp"
 	"mesh-bot/internal/notify"
@@ -59,6 +60,8 @@ func main() {
 		runYunxiao(args)
 	case "mcp":
 		runMCP(args)
+	case "discover":
+		runDiscover()
 	case "-h", "--help", "help":
 		printUsage()
 	default:
@@ -89,6 +92,7 @@ func printUsage() {
   mesh-bot yunxiao repos      通过本机 aliyun CLI 列出云效代码库及本机克隆匹配
   mesh-bot yunxiao branches   查询指定云效仓库最新活跃分支与提交记录
   mesh-bot mcp                启动异步 stdio MCP Server（供 agy/claude/codex/opencode 接入）
+  mesh-bot discover           自动扫描局域网内正在运行的 MeshBot Hub
   mesh-bot version            显示当前版本与 Commit SHA
 
 常用示例:
@@ -231,6 +235,9 @@ func runHub(args []string) {
 	if err != nil {
 		log.Fatalf("Hub 启动失败: %v", err)
 	}
+	beaconCtx, beaconCancel := context.WithCancel(context.Background())
+	defer beaconCancel()
+	_ = discovery.StartBeacon(beaconCtx, *listen, "MeshBot-Hub")
 	log.Printf("MeshBot Hub 已启动: http://%s", bound)
 
 	sigCh := make(chan os.Signal, 1)
@@ -343,6 +350,15 @@ func runTrigger(args []string) {
 	}
 	defer resp.Body.Close()
 	fmt.Println("已触发 MeshBot 自检与全员冲突检测。")
+}
+
+func runDiscover() {
+	fmt.Println("正在扫描局域网 MeshBot Hub（UDP :19819）...")
+	ann, err := discovery.Discover(context.Background(), 2500*time.Millisecond)
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+	fmt.Printf("✅ 发现内网 Hub:\n  地址: %s\n  节点: %s (%s)\n", ann.HubURL, ann.HubName, ann.Hostname)
 }
 
 func runMCP(args []string) {

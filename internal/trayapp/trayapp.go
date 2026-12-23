@@ -1549,6 +1549,15 @@ func (u *appUI) renderSettingsTab(c *ui.Context, th *ui.Theme, cfg config.Config
 			}
 		})
 		ui.Row(c).FillWidth().Gap(8).Children(func() {
+			if ui.Button(c, "扫描内网 Hub").Grow(1).Clicked() {
+				go func() {
+					if ann, err := u.ag.DiscoverAndConnectHub(u.ctx); err != nil {
+						u.showToast("未发现内网 Hub")
+					} else {
+						u.showToast("已连接 Hub: " + ann.HubURL)
+					}
+				}()
+			}
 			if ui.Button(c, "复制 Hub 地址").Grow(1).Clicked() {
 				addr := cfg.HubURL
 				if cfg.EmbedHub {

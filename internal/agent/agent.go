@@ -21,6 +21,7 @@ import (
 
 	"mesh-bot/internal/ai"
 	"mesh-bot/internal/config"
+	"mesh-bot/internal/discovery"
 	"mesh-bot/internal/gitops"
 	"mesh-bot/internal/hub"
 	"mesh-bot/internal/notify"
@@ -258,6 +259,9 @@ func (a *Agent) Start(parentCtx context.Context) error {
 			a.embeddedHub = h
 			a.mu.Unlock()
 			a.addLog("内嵌 Hub 已启动: %s", bound)
+			if err := discovery.StartBeacon(ctx, cfg.HubListenAddr, cfg.DisplayName); err != nil {
+				a.addLog("局域网自动发现广播启动警告: %v", err)
+			}
 		}
 	}
 
@@ -1207,6 +1211,26 @@ func (a *Agent) watchLoop(ctx context.Context) {
 	}
 }
 
+// DiscoverAndConnectHub probes the LAN for an active MeshBot Hub and switches to it if found.
+func (a *Agent) DiscoverAndConnectHub(ctx context.Context) (*discovery.Announcement, error) {
+	ann, err := discovery.Discover(ctx, 2*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	a.mu.Lock()
+	a.cfg.HubURL = strings.TrimRight(ann.HubURL, "/")
+	a.state.HubURL = a.cfg.HubURL
+	cfgCopy := *a.cfg
+	cfgPath := a.cfgPath
+	a.mu.Unlock()
+	if cfgPath != "" {
+		_ = config.Save(cfgPath, &cfgCopy)
+	}
+	a.addLog("📡 已自动发现并切换内网 Hub: %s (%s)", ann.HubURL, ann.HubName)
+	a.notifyUI(nil)
+	return ann, nil
+}
+
 func (a *Agent) sseLoop(ctx context.Context) {
 	for {
 		if ctx.Err() != nil {
@@ -1217,11 +1241,18 @@ func (a *Agent) sseLoop(ctx context.Context) {
 			a.mu.Lock()
 			wasConnected := a.state.Connected
 			a.state.Connected = false
+			embedHub := a.cfg.EmbedHub
 			a.mu.Unlock()
 			if wasConnected {
-				a.addLog("与内网 Hub 断开连接，3 秒后重连...")
+				a.addLog("与内网 Hub 断开连接，正在重试并探测局域网 Hub...")
 			}
 			a.notifyUI(nil)
+			// Auto-discover LAN Hub when not running embedded Hub locally
+			if !embedHub {
+				if ann, derr := a.DiscoverAndConnectHub(ctx); derr == nil && ann != nil {
+					continue
+				}
+			}
 		}
 		select {
 		case <-ctx.Done():
