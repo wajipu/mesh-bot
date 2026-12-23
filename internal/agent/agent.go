@@ -329,6 +329,40 @@ func (a *Agent) ListYunxiaoCommits(ctx context.Context, yxRepoID int64, branch s
 	return a.yx.ListCommits(ctx, yxRepoID, branch, count)
 }
 
+// UserIdentity aggregates local Git identity and Yunxiao token identity for auto-matching task cards.
+type UserIdentity struct {
+	GitName       string `json:"git_name,omitempty"`
+	GitEmail      string `json:"git_email,omitempty"`
+	YunxiaoUserID string `json:"yunxiao_user_id,omitempty"`
+	YunxiaoName   string `json:"yunxiao_name,omitempty"`
+	YunxiaoEmail  string `json:"yunxiao_email,omitempty"`
+}
+
+// ResolveIdentity reads local git config user.name/email and Yunxiao CurrentUser.
+func (a *Agent) ResolveIdentity(ctx context.Context) UserIdentity {
+	gitName, gitEmail := gitops.LocalGitUser(ctx)
+	id := UserIdentity{
+		GitName:  gitName,
+		GitEmail: gitEmail,
+	}
+	if a.yx != nil && a.yx.Available() {
+		if u, err := a.yx.CurrentUser(ctx); err == nil && u != nil {
+			id.YunxiaoUserID = u.ID
+			id.YunxiaoName = u.Name
+			id.YunxiaoEmail = u.Email
+		}
+	}
+	return id
+}
+
+// SearchMyYunxiaoWorkItems fetches Yunxiao Projex workitems assigned to the current user.
+func (a *Agent) SearchMyYunxiaoWorkItems(ctx context.Context) ([]yunxiao.WorkItem, error) {
+	if a.yx == nil {
+		return nil, fmt.Errorf("云效客户端未初始化")
+	}
+	return a.yx.SearchMyWorkItems(ctx, 15)
+}
+
 // SearchYunxiaoWorkItems searches Yunxiao Projex issues (Req / Task / Bug).
 func (a *Agent) SearchYunxiaoWorkItems(ctx context.Context, keyword string) ([]yunxiao.WorkItem, error) {
 	if a.yx == nil {

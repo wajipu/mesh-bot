@@ -53,6 +53,10 @@ type appUI struct {
 	yxIssuesLoad    bool
 	yxIssuesErr     string
 	yxIssues        []yunxiao.WorkItem
+	yxMyIssues      []yunxiao.WorkItem
+	yxBoardSyncing  bool
+	identity        agent.UserIdentity
+	boardScope      int // 0: 我的任务, 1: 全队任务, 2: 仅已关联
 	toastText       string
 	toastExp        time.Time
 }
@@ -249,6 +253,8 @@ func Run(ctx context.Context, ag *agent.Agent) error {
 
 		// Auto-check updates silently on launch and every 30 minutes
 		go func() {
+			// Immediately resolve local Git + Yunxiao identity and sync user's Yunxiao issues to Kanban
+			viewModel.syncIdentityAndIssues()
 			select {
 			case <-ctx.Done():
 				return
@@ -608,12 +614,54 @@ type taskCard struct {
 	issueURL    string
 	issueType   string
 	issueStatus string
+	isLinked    bool
+	rawItem     *yunxiao.WorkItem
 	repoID      string
 	repoName    string
 	branch      string
 	members     []string
 	commits     []protocol.CommitSummary
 	replies     []botReply
+}
+
+func (u *appUI) syncIdentityAndIssues() {
+	u.mu.Lock()
+	if u.yxBoardSyncing {
+		u.mu.Unlock()
+		return
+	}
+	u.yxBoardSyncing = true
+	fly := u.flyout
+	u.mu.Unlock()
+	if fly != nil {
+		fly.Invalidate()
+	}
+
+	id := u.ag.ResolveIdentity(u.ctx)
+	var myItems, teamItems []yunxiao.WorkItem
+	if u.ag.YunxiaoAvailable() {
+		if items, err := u.ag.SearchMyYunxiaoWorkItems(u.ctx); err == nil {
+			myItems = items
+		}
+		if items, err := u.ag.SearchYunxiaoWorkItems(u.ctx, ""); err == nil {
+			teamItems = items
+		}
+	}
+
+	u.mu.Lock()
+	u.identity = id
+	if len(myItems) > 0 {
+		u.yxMyIssues = myItems
+	}
+	if len(teamItems) > 0 {
+		u.yxIssues = teamItems
+	}
+	u.yxBoardSyncing = false
+	f := u.flyout
+	u.mu.Unlock()
+	if f != nil {
+		f.Invalidate()
+	}
 }
 
 func appendUniqueMember(list []string, name string) []string {
@@ -674,9 +722,52 @@ func (u *appUI) renderKanbanTab(c *ui.Context, th *ui.Theme, st protocol.HubStat
 		tc.issueURL = rc.LinkedIssueURL
 		tc.issueType = rc.LinkedIssueType
 		tc.issueStatus = rc.LinkedIssueStatus
+		tc.isLinked = true
 		tc.repoID = rc.RepoID
 		tc.repoName = rc.Name
 		tc.members = appendUniqueMember(tc.members, rc.LinkedIssueAssignee)
+	}
+
+	// 1b. Merge auto-fetched Yunxiao issues based on boardScope (0: 我的任务, 1: 全队任务, 2: 仅已关联)
+	u.mu.RLock()
+	ident := u.identity
+	syncing := u.yxBoardSyncing
+	myItems := append([]yunxiao.WorkItem(nil), u.yxMyIssues...)
+	teamItems := append([]yunxiao.WorkItem(nil), u.yxIssues...)
+	scope := u.boardScope
+	u.mu.RUnlock()
+
+	var autoIssues []yunxiao.WorkItem
+	switch scope {
+	case 0:
+		autoIssues = myItems
+	case 1:
+		autoIssues = teamItems
+	}
+	for i := range autoIssues {
+		it := autoIssues[i]
+		if it.SerialNumber == "" {
+			continue
+		}
+		tc := getOrCreate("issue:" + it.SerialNumber)
+		if tc.issueKey == "" {
+			tc.issueKey = it.SerialNumber
+		}
+		if tc.issueTitle == "" {
+			tc.issueTitle = it.Subject
+		}
+		if tc.issueURL == "" {
+			tc.issueURL = it.WebURL
+		}
+		if tc.issueType == "" {
+			tc.issueType = emptyOr(it.WorkitemType.Name, it.CategoryID)
+		}
+		if tc.issueStatus == "" {
+			tc.issueStatus = emptyOr(it.Status.DisplayName, it.Status.Name)
+		}
+		cp := it
+		tc.rawItem = &cp
+		tc.members = appendUniqueMember(tc.members, it.AssignedTo.Name)
 	}
 
 	// 2. Attach participating peers & recent commits from live Hub peer state
@@ -850,9 +941,48 @@ func (u *appUI) renderKanbanTab(c *ui.Context, th *ui.Theme, st protocol.HubStat
 		case hasPass:
 			doneCards = append(doneCards, tc)
 		default:
-			todoCards = append(todoCards, tc)
+			stLower := strings.ToLower(tc.issueStatus)
+			switch {
+			case strings.Contains(tc.issueStatus, "完成") || strings.Contains(tc.issueStatus, "解决") || strings.Contains(tc.issueStatus, "关闭") || strings.Contains(stLower, "done"):
+				doneCards = append(doneCards, tc)
+			case strings.Contains(tc.issueStatus, "处理中") || strings.Contains(tc.issueStatus, "进行中") || strings.Contains(tc.issueStatus, "开发中") || strings.Contains(stLower, "progress"):
+				doingCards = append(doingCards, tc)
+			default:
+				todoCards = append(todoCards, tc)
+			}
 		}
 	}
+
+	// Compact Identity + Yunxiao Issue Scope Bar above the 3 Kanban columns
+	idParts := []string{}
+	if ident.YunxiaoName != "" {
+		idParts = append(idParts, "云效: "+ident.YunxiaoName)
+	}
+	if ident.GitName != "" {
+		idParts = append(idParts, "Git: "+ident.GitName)
+	}
+	idLabel := "当前身份: " + emptyOr(strings.Join(idParts, " · "), cfg.DisplayName)
+
+	ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+		ui.Text(c, idLabel).FontSize(11).TextColor(th.TextMuted)
+		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Segmented(c, &u.boardScope,
+				fmt.Sprintf("我的任务 (%d)", len(myItems)),
+				fmt.Sprintf("全队任务 (%d)", len(teamItems)),
+				"仅已关联",
+			)
+			if u.ag.YunxiaoAvailable() {
+				syncTxt := "同步云效"
+				if syncing {
+					syncTxt = "同步中..."
+				}
+				if ui.Button(c, syncTxt).Clicked() && !syncing {
+					go u.syncIdentityAndIssues()
+					u.showToast("正在同步云效工单与本地 Git 身份...")
+				}
+			}
+		})
+	})
 
 	// 3-Column Trello-style Kanban Board
 	colBg := ui.RGBA(255, 255, 255, 0.03)
@@ -912,7 +1042,7 @@ func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, do
 							if card.issueStatus != "" {
 								ui.Text(c, card.issueStatus).FontSize(9.5).TextColor(th.TextMuted)
 							}
-							if card.issueKey != "" {
+							if card.isLinked && card.issueKey != "" {
 								iKey := card.issueKey
 								closeBox := ui.Box(c).Padding(0, 5).Radius(4).Background(subtleBg).Children(func() {
 									ui.Text(c, "×").FontSize(11).Bold().TextColor(th.TextMuted)
@@ -922,6 +1052,18 @@ func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, do
 										u.showToast(err.Error())
 									} else {
 										u.showToast("已取消关联 " + iKey)
+									}
+								}
+							} else if card.rawItem != nil {
+								raw := *card.rawItem
+								bindBox := ui.Box(c).Padding(1, 5).Radius(4).Background(subtleBg).Children(func() {
+									ui.Text(c, "关联").FontSize(9).TextColor(th.Accent)
+								})
+								if bindBox.Clicked() {
+									if err := u.ag.LinkIssueToRepo("", raw); err != nil {
+										u.showToast(err.Error())
+									} else {
+										u.showToast("已将 " + raw.SerialNumber + " 关联到监听项目")
 									}
 								}
 							}

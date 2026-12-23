@@ -129,10 +129,11 @@ type WorkItem struct {
 
 // Client invokes the local `aliyun devops` CLI to query Yunxiao Codeup & Projex.
 type Client struct {
-	mu      sync.Mutex
-	cfg     Config
-	orgID   string
-	spaceID string
+	mu          sync.Mutex
+	cfg         Config
+	orgID       string
+	spaceID     string
+	currentUser *CurrentUserInfo
 }
 
 // NewClient creates a Yunxiao CLI client.
@@ -386,8 +387,9 @@ func ExtractIssueKey(texts ...string) string {
 
 // CurrentUserInfo holds the authenticated Yunxiao user's identity.
 type CurrentUserInfo struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	Email string `json:"email"`
 }
 
 // WorkflowStatus represents a valid status node in a Yunxiao workitem workflow.
@@ -398,8 +400,16 @@ type WorkflowStatus struct {
 	NameEn      string `json:"nameEn"`
 }
 
-// CurrentUser returns the Yunxiao user bound to the local aliyun CLI token.
+// CurrentUser returns the Yunxiao user bound to the local aliyun CLI token (cached).
 func (c *Client) CurrentUser(ctx context.Context) (*CurrentUserInfo, error) {
+	c.mu.Lock()
+	if c.currentUser != nil {
+		cp := *c.currentUser
+		c.mu.Unlock()
+		return &cp, nil
+	}
+	c.mu.Unlock()
+
 	out, err := c.run(ctx, "devops", "base-get-user-by-token")
 	if err != nil {
 		return nil, err
@@ -411,7 +421,66 @@ func (c *Client) CurrentUser(ctx context.Context) (*CurrentUserInfo, error) {
 	if u.ID == "" {
 		return nil, fmt.Errorf("未获取到当前云效用户 ID")
 	}
+	c.mu.Lock()
+	c.currentUser = &u
+	c.mu.Unlock()
 	return &u, nil
+}
+
+// SearchMyWorkItems queries Yunxiao Projex workitems assigned to the current authenticated user.
+func (c *Client) SearchMyWorkItems(ctx context.Context, perPage int) ([]WorkItem, error) {
+	orgID, err := c.OrganizationID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	spaceID, err := c.DefaultSpaceID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	user, err := c.CurrentUser(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if perPage <= 0 || perPage > 50 {
+		perPage = 15
+	}
+	cond := map[string]any{
+		"conditionGroups": [][]map[string]any{
+			{
+				{
+					"fieldIdentifier": "assignedTo",
+					"operator":        "CONTAINS",
+					"value":           []string{user.ID},
+					"toValue":         nil,
+					"className":       "user",
+					"format":          "list",
+				},
+			},
+		},
+	}
+	condBytes, _ := json.Marshal(cond)
+	out, err := c.run(ctx, "devops", "projex-search-workitems",
+		"--organization-id", orgID,
+		"--space-id", spaceID,
+		"--category", "Req,Task,Bug",
+		"--per-page", strconv.Itoa(perPage),
+		"--conditions", string(condBytes),
+	)
+	if err != nil {
+		return nil, err
+	}
+	var items []WorkItem
+	if err := json.Unmarshal(out, &items); err != nil {
+		return nil, fmt.Errorf("解析我的云效工作项失败: %w", err)
+	}
+	for i := range items {
+		sp := items[i].Space.ID
+		if sp == "" {
+			sp = spaceID
+		}
+		items[i].WebURL = fmt.Sprintf("https://devops.aliyun.com/projex/project/%s/workitem/%s", sp, items[i].ID)
+	}
+	return items, nil
 }
 
 // DefaultTaskTypeID discovers the project's default "任务" (Task) workitemType ID.

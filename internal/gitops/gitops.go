@@ -35,6 +35,18 @@ type RepoState struct {
 	Fingerprint   string
 }
 
+// LocalGitUser reads global git user.name and user.email from the local machine.
+func LocalGitUser(ctx context.Context) (name string, email string) {
+	home, _ := os.UserHomeDir()
+	if out, err := runGit(ctx, home, "config", "--get", "user.name"); err == nil {
+		name = strings.TrimSpace(out)
+	}
+	if out, err := runGit(ctx, home, "config", "--get", "user.email"); err == nil {
+		email = strings.TrimSpace(out)
+	}
+	return name, email
+}
+
 // DetectRepoID derives a canonical repository identifier shared across colleagues' machines.
 func DetectRepoID(ctx context.Context, repoPath string) (repoID string, repoName string, err error) {
 	absPath, err := filepath.Abs(repoPath)
