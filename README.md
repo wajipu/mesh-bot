@@ -29,16 +29,24 @@
 
 ## 内网队友 30 秒一键安装（推荐）
 
-公司内网同事直接从**云效 Codeup（众流组织内公开）**克隆并运行一键脚本，即可自动完成：**编译 `MeshBot.app` + 安装 Skill + 注册 `mesh-bot` MCP + 写入全局协同规则（Antigravity / Claude Code / Codex）+ 自动发现局域网 Hub**：
+### 方式一：免编译直接下载预编译安装包（无需安装 Go）
+
+前往 [GitHub Releases](https://github.com/wajipu/mesh-bot/releases/latest) 下载对应芯片的压缩包：
+- Apple Silicon (M1/M2/M3/M4)：`MeshBot-darwin-arm64.zip`
+- Intel Mac：`MeshBot-darwin-amd64.zip`
+- Linux 服务器（Hub / Daemon）：`mesh-bot-linux-amd64.tar.gz`
+
+解压后将 `MeshBot.app` 拖入 `/Applications`（如 macOS 提示未签名，执行 `xattr -dr com.apple.quarantine /Applications/MeshBot.app` 即可打开）。
+
+### 方式二：源码一键安装（自动配齐 App + Skill + MCP + 全局规则）
 
 ```bash
-git clone git@codeup.aliyun.com:63043643cb9d006848793bd7/mesh-bot.git
+git clone https://github.com/wajipu/mesh-bot.git
 cd mesh-bot
 ./scripts/install-team.sh
 open dist/MeshBot.app
 ```
 
-- 云效仓库地址：`https://codeup.aliyun.com/63043643cb9d006848793bd7/mesh-bot`（组织 ID：`63043643cb9d006848793bd7`）
 - 局域网内打开 `MeshBot.app` 后会自动通过 UDP `:19819` 发现队长机的内网 Hub，无需手动填 IP；也可点击状态栏 **「项目」→「从云效选择」** 一键勾选本机已有仓库。
 
 ### 规则与 Skill 文件
@@ -46,10 +54,9 @@ open dist/MeshBot.app
 - Agent Skill 源文件：[skills/mesh-bot/SKILL.md](skills/mesh-bot/SKILL.md)
 - 仅安装 Skill：`./scripts/install-skill.sh`
 
-## 构建
+## 本地构建
 
 ```bash
-cd /Users/wajipu/Documents/company_project/mesh-bot
 go build -o bin/mesh-bot ./cmd/mesh-bot
 ```
 

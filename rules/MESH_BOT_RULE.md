@@ -1,6 +1,6 @@
 ## 内网多人协同自检与云效 MR 闭环（MeshBot MCP）
 
-当在已接入 `MeshBot` 的内网/云效代码仓库（如众流 `codeup.aliyun.com/63043643cb9d006848793bd7/...` 或已加入 `~/.mesh-bot/config.json` 监听列表的本地仓库）进行需求开发、Bug 修复或提交代码时（不用于 KoKLam GitHub PR，GitHub PR 仍走 `koklam-pr-bot`）：
+当在已接入 `MeshBot` 的内网/云效代码仓库（如 `codeup.aliyun.com/<org-id>/...` 或已加入 `~/.mesh-bot/config.json` 监听列表的本地仓库）进行需求开发、Bug 修复或提交代码时：
 
 1. **暂不自动建单**：默认**不要自动调用 `mesh_create_issue` 创建新工单**（仅当用户明确要求建单时再建）；若当前仓库已绑定云效工单，直接复用即可。
 2. **提交 commit / WIP 后触发审查并评论**：开发完成提交改动（或 WIP）后，调用 `mesh_review_local(repo_path="<本地仓库绝对路径>", agent_session="<agent>:<session_id>", wait=true)` 触发审查并等待精简结构化结论（MeshBot 会自动把审查评论写入已关联的云效工单）。
