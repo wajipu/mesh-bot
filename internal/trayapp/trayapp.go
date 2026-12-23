@@ -28,7 +28,7 @@ type appUI struct {
 
 	mu            sync.RWMutex
 	state         protocol.HubState
-	activeTab       int // 0: 总览, 1: 冲突, 2: 自检, 3: 日志, 4: 设置
+	activeTab       int // 0: 看板, 1: 项目, 2: 日志, 3: 设置
 	selPeerID       string
 	pokeCount       int
 	modelDraft    string
@@ -126,8 +126,8 @@ func Run(ctx context.Context, ag *agent.Agent) error {
 		fly := mygo.NewFlyout(mygo.FlyoutOptions{
 			Tray:         t,
 			Placement:    mygo.PlacementBottom,
-			Width:        640,
-			Height:       640,
+			Width:        760,
+			Height:       620,
 			Popover:      true,
 			Focusable:    true,
 			Hidden:       true,
@@ -398,26 +398,33 @@ func (u *appUI) render(c *ui.Context) {
 	}
 
 	ui.Column(c).Fill().Children(func() {
-		// ── Header ──────────────────────────────────────────────
-		ui.Row(c).FillWidth().Padding(14, 16, 10, 16).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-			ui.Column(c).Gap(2).Children(func() {
-				ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
-					dotColor := statusDotColor(th, st)
-					mascotFace := mascotEmoji(moodForState(st))
-					if ui.Box(c).Padding(1, 4).Radius(6).Children(func() {
-						ui.Text(c, mascotFace).FontSize(14)
-					}).Clicked() {
-						u.pokeMascot()
-					}
-					ui.Text(c, "MeshBot").FontSize(14.5).Bold().TextColor(th.Text)
-					u.pill(c, statusLabel(st), dotColor, th.Dark)
-				})
-				hubText := cfg.HubURL
-				if cfg.EmbedHub {
-					hubText = "Hub " + guessLANAddress(cfg.HubListenAddr)
+		// ── Header (Trello-style: Brand + Member Avatar Stack + Actions) ──
+		ui.Row(c).FillWidth().Padding(12, 16, 10, 16).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10).Children(func() {
+			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+				dotColor := statusDotColor(th, st)
+				mascotFace := mascotEmoji(moodForState(st))
+				if ui.Box(c).Padding(1, 4).Radius(6).Children(func() {
+					ui.Text(c, mascotFace).FontSize(15)
+				}).Clicked() {
+					u.pokeMascot()
 				}
-				ui.Text(c, fmt.Sprintf("%s  ·  %s", hubText, u.ag.ResolvedAIProvider())).
-					FontSize(11).TextColor(th.TextMuted)
+				ui.Column(c).Gap(1).Children(func() {
+					ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, "MeshBot").FontSize(14.5).Bold().TextColor(th.Text)
+						u.pill(c, statusLabel(st), dotColor, th.Dark)
+					})
+					hubText := cfg.HubURL
+					if cfg.EmbedHub {
+						hubText = "Hub " + guessLANAddress(cfg.HubListenAddr)
+					}
+					ui.Text(c, fmt.Sprintf("%s · %s", hubText, u.ag.ResolvedAIProvider())).
+						FontSize(10.5).TextColor(th.TextMuted)
+				})
+				// Member Avatar Stack right in Header
+				if len(st.Peers) > 0 {
+					ui.Box(c).Width(1).Height(22).Background(cardBorder)
+					u.renderAvatarStrip(c, th, st.Peers, cfg.PeerID, 5, true)
+				}
 			})
 
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
@@ -443,13 +450,45 @@ func (u *appUI) render(c *ui.Context) {
 			})
 		})
 
-		// ── Segmented Navigation ────────────────────────────────
-		conflictTab := "冲突"
-		if activeConflicts > 0 {
-			conflictTab = fmt.Sprintf("冲突(%d)", activeConflicts)
+		// Selected peer inline detail strip when user clicks a header avatar
+		if u.selPeerID != "" {
+			for _, p := range st.Peers {
+				if p.PeerID == u.selPeerID {
+					statusTxt := "离线"
+					dotColor := th.TextMuted
+					if p.Online {
+						statusTxt = "在线"
+						dotColor = th.Success
+					}
+					repoDesc := "暂未监听项目"
+					if len(p.Repos) > 0 {
+						r0 := p.Repos[0]
+						repoDesc = fmt.Sprintf("%s @ %s", r0.RepoName, r0.Branch)
+						if r0.IsDirty {
+							repoDesc += " · WIP"
+						}
+					}
+					ui.Row(c).FillWidth().Padding(0, 16, 8, 16).Children(func() {
+						ui.Row(c).FillWidth().Padding(5, 10).Radius(8).Background(subtleBg).Border(1, cardBorder).
+							AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+							ui.Text(c, fmt.Sprintf("%s  ·  %s  ·  AI: %s", p.DisplayName, repoDesc, emptyOr(p.AIProvider, "未知"))).
+								FontSize(11).TextColor(th.Text)
+							u.pill(c, statusTxt, dotColor, th.Dark)
+						})
+					})
+					break
+				}
+			}
 		}
+
+		// ── Segmented Navigation (4 clean tabs) ─────────────────
+		boardTab := "看板"
+		if activeConflicts > 0 {
+			boardTab = fmt.Sprintf("看板 (%d冲突)", activeConflicts)
+		}
+		projTab := fmt.Sprintf("项目 (%d)", countEnabledRepos(cfg.Repos))
 		ui.Box(c).FillWidth().Padding(0, 16, 10, 16).Children(func() {
-			ui.Segmented(c, &u.activeTab, "总览", conflictTab, "自检", "日志", "设置").FillWidth()
+			ui.Segmented(c, &u.activeTab, boardTab, projTab, "日志", "设置").FillWidth()
 		})
 
 		ui.Divider(c)
@@ -486,14 +525,12 @@ func (u *appUI) render(c *ui.Context) {
 			ui.Column(c).FillWidth().Padding(12, 16, 14, 16).Gap(12).Children(func() {
 				switch u.activeTab {
 				case 0:
-					u.renderOverviewTab(c, th, st, cfg, cardBg, cardBorder, subtleBg)
+					u.renderKanbanTab(c, th, st, conflicts, cardBg, cardBorder, subtleBg)
 				case 1:
-					u.renderConflictsTab(c, th, conflicts, cardBg, cardBorder, subtleBg)
+					u.renderProjectsTab(c, th, st, cfg, cardBg, cardBorder, subtleBg)
 				case 2:
-					u.renderReviewsTab(c, th, st, cardBg, cardBorder, subtleBg)
-				case 3:
 					u.renderLogsTab(c, th, st, cardBg, cardBorder, subtleBg)
-				case 4:
+				case 3:
 					u.renderSettingsTab(c, th, cfg, cardBg, cardBorder)
 				}
 			})
@@ -542,112 +579,203 @@ func (u *appUI) render(c *ui.Context) {
 	})
 }
 
-func (u *appUI) renderOverviewTab(c *ui.Context, th *ui.Theme, st protocol.HubState, cfg config.Config, cardBg, cardBorder, subtleBg ui.Color) {
-	// Section 0: Live Running Tasks (yours + teammates' bots)
-	runningReviews, runningConflicts := collectRunningTasks(st)
-	totalRunning := len(runningReviews) + len(runningConflicts)
-	if totalRunning > 0 {
-		ui.Column(c).FillWidth().Gap(6).Children(func() {
-			u.sectionHeader(c, th, fmt.Sprintf("执行中 (%d)", totalRunning), "", nil)
-			runningBg := th.Accent
-			runningBg.A = 24
-			runningBorder := th.Accent
-			runningBorder.A = 85
-			ui.Column(c).FillWidth().Gap(6).Children(func() {
-				for _, r := range runningReviews {
-					elapsed := int(time.Since(r.CreatedAt).Seconds())
-					if elapsed < 0 {
-						elapsed = 0
-					}
-					stage := emptyOr(r.Stage, "AI 审查中...")
-					ui.Column(c).FillWidth().Padding(8, 11).Radius(9).Background(runningBg).Border(1, runningBorder).Gap(4).Children(func() {
-						ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-							ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-								ui.Text(c, fmt.Sprintf("%s · %s", r.DisplayName, r.RepoName)).FontSize(12.5).Bold().TextColor(th.Text)
-								ui.Text(c, fmt.Sprintf("(%s · %s)", r.Branch, stage)).FontSize(11).TextColor(th.TextMuted)
-							})
-							u.pill(c, fmt.Sprintf("已运行 %ds", elapsed), th.Accent, th.Dark)
-						})
-						u.renderLiveLinesBox(c, th, r.LiveLines)
-					})
-				}
-				for _, cp := range runningConflicts {
-					elapsed := int(time.Since(cp.CreatedAt).Seconds())
-					if elapsed < 0 {
-						elapsed = 0
-					}
-					stage := emptyOr(cp.Stage, "跨人冲突检测中...")
-					ui.Column(c).FillWidth().Padding(8, 11).Radius(9).Background(runningBg).Border(1, runningBorder).Gap(4).Children(func() {
-						ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-							ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-								ui.Text(c, fmt.Sprintf("%s 护盘 · %s ↔ %s", cp.TargetName, cp.SourceName, cp.TargetName)).FontSize(12.5).Bold().TextColor(th.Text)
-								ui.Text(c, fmt.Sprintf("(%s · %s)", cp.RepoName, stage)).FontSize(11).TextColor(th.TextMuted)
-							})
-							u.pill(c, fmt.Sprintf("已运行 %ds", elapsed), th.Accent, th.Dark)
-						})
-						u.renderLiveLinesBox(c, th, cp.LiveLines)
-					})
-				}
+type kanbanCard struct {
+	labelColor ui.Color
+	labelText  string
+	title      string
+	branch     string
+	summary    string
+	meta       string
+	liveLines  []string
+	members    []string
+	fixPrompt  string
+}
+
+func (u *appUI) renderKanbanTab(c *ui.Context, th *ui.Theme, st protocol.HubState, conflicts []protocol.ConflictReport, cardBg, cardBorder, subtleBg ui.Color) {
+	var todoCards, doingCards, doneCards []kanbanCard
+
+	for _, cp := range conflicts {
+		members := []string{cp.SourceName, cp.TargetName}
+		meta := ""
+		if cp.DurationMs > 0 {
+			meta = fmt.Sprintf("%.1fs", float64(cp.DurationMs)/1000)
+		}
+		switch cp.Status {
+		case protocol.ConflictRunning:
+			elapsed := int(time.Since(cp.CreatedAt).Seconds())
+			if elapsed < 0 {
+				elapsed = 0
+			}
+			doingCards = append(doingCards, kanbanCard{
+				labelColor: th.Accent,
+				labelText:  "护盘检测",
+				title:      cp.RepoName,
+				branch:     cp.SourceBranch + " ↔ " + cp.TargetBranch,
+				summary:    emptyOr(cp.Stage, cp.Summary),
+				meta:       fmt.Sprintf("%ds", elapsed),
+				liveLines:  cp.LiveLines,
+				members:    members,
 			})
-		})
+		case protocol.ConflictText, protocol.ConflictSemantic, protocol.ConflictBoth:
+			lbl, col := conflictStyle(th, cp.Status)
+			todoCards = append(todoCards, kanbanCard{
+				labelColor: col,
+				labelText:  lbl,
+				title:      cp.RepoName,
+				branch:     cp.SourceBranch + " ↔ " + cp.TargetBranch,
+				summary:    cp.Summary,
+				meta:       meta,
+				members:    members,
+				fixPrompt:  cp.FixPrompt,
+			})
+		case protocol.ConflictClean:
+			doneCards = append(doneCards, kanbanCard{
+				labelColor: th.Success,
+				labelText:  "无冲突",
+				title:      cp.RepoName,
+				branch:     cp.SourceBranch + " ↔ " + cp.TargetBranch,
+				summary:    cp.Summary,
+				meta:       meta,
+				members:    members,
+			})
+		}
 	}
 
-	// Section 1: Compact Online Member Avatar Strip (like reference image 1)
-	ui.Column(c).FillWidth().Gap(6).Children(func() {
-		ui.Row(c).FillWidth().Padding(8, 12).Radius(9).Background(cardBg).Border(1, cardBorder).
-			AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
-			onlineCnt := 0
-			for _, p := range st.Peers {
-				if p.Online {
-					onlineCnt++
-				}
+	for _, r := range st.Reviews {
+		meta := r.Provider
+		if r.DurationMs > 0 {
+			meta += fmt.Sprintf(" · %.1fs", float64(r.DurationMs)/1000)
+		}
+		switch r.Status {
+		case protocol.ReviewRunning:
+			elapsed := int(time.Since(r.CreatedAt).Seconds())
+			if elapsed < 0 {
+				elapsed = 0
 			}
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "在线成员:").FontSize(11.5).Bold().TextColor(th.TextMuted)
-				if len(st.Peers) == 0 {
-					ui.Text(c, "暂无其他队友").FontSize(11).TextColor(th.TextMuted)
-				} else {
-					u.renderAvatarStrip(c, th, st.Peers, cfg.PeerID, 6, true)
-				}
+			doingCards = append(doingCards, kanbanCard{
+				labelColor: th.Accent,
+				labelText:  "AI 自检",
+				title:      r.RepoName,
+				branch:     r.Branch,
+				summary:    emptyOr(r.Stage, r.Summary),
+				meta:       fmt.Sprintf("%s · %ds", r.Provider, elapsed),
+				liveLines:  r.LiveLines,
+				members:    []string{r.DisplayName},
 			})
-			ui.Text(c, fmt.Sprintf("%d/%d 在线", onlineCnt, len(st.Peers))).FontSize(10.5).TextColor(th.TextMuted)
+		case protocol.ReviewIssues, protocol.ReviewWarn, protocol.ReviewNeedsDecision, protocol.ReviewError:
+			lbl, col := reviewStyle(th, r.Status)
+			todoCards = append(todoCards, kanbanCard{
+				labelColor: col,
+				labelText:  lbl,
+				title:      r.RepoName,
+				branch:     r.Branch,
+				summary:    r.Summary,
+				meta:       meta,
+				members:    []string{r.DisplayName},
+				fixPrompt:  r.FixPrompt,
+			})
+		case protocol.ReviewPass:
+			doneCards = append(doneCards, kanbanCard{
+				labelColor: th.Success,
+				labelText:  "通过",
+				title:      r.RepoName,
+				branch:     r.Branch,
+				summary:    r.Summary,
+				meta:       meta,
+				members:    []string{r.DisplayName},
+			})
+		}
+	}
+
+	// 3-Column Trello-style Kanban Board
+	colBg := ui.RGBA(255, 255, 255, 0.03)
+	if !th.Dark {
+		colBg = ui.RGBA(0, 0, 0, 0.035)
+	}
+	ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Start).Children(func() {
+		u.renderKanbanColumn(c, th, "待处理", th.Danger, todoCards, colBg, cardBg, cardBorder, "风平浪静，暂无冲突或待修项")
+		u.renderKanbanColumn(c, th, "执行中", th.Accent, doingCards, colBg, cardBg, cardBorder, "空闲待命中")
+		u.renderKanbanColumn(c, th, "已通过", th.Success, doneCards, colBg, cardBg, cardBorder, "通过的自检与无冲突记录会显示在此")
+	})
+}
+
+func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, dotColor ui.Color, cards []kanbanCard, colBg, cardBg, cardBorder ui.Color, emptyText string) {
+	ui.Column(c).Grow(1).Padding(8).Radius(10).Background(colBg).Border(1, cardBorder).Gap(8).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Padding(0, 2).Children(func() {
+			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Box(c).Size(7, 7).Radius(4).Background(dotColor)
+				ui.Text(c, title).FontSize(12).Bold().TextColor(th.Text)
+			})
+			ui.Text(c, fmt.Sprintf("%d", len(cards))).FontSize(11).TextColor(th.TextMuted)
 		})
 
-		// Clicking any avatar reveals that teammate's detail strip inline
-		if u.selPeerID != "" {
-			for _, p := range st.Peers {
-				if p.PeerID == u.selPeerID {
-					statusTxt := "离线"
-					dotColor := th.TextMuted
-					if p.Online {
-						statusTxt = "在线"
-						dotColor = th.Success
-					}
-					repoDesc := "暂未监听项目"
-					if len(p.Repos) > 0 {
-						r0 := p.Repos[0]
-						repoDesc = fmt.Sprintf("%s @ %s", r0.RepoName, r0.Branch)
-						if r0.IsDirty {
-							repoDesc += " · WIP"
-						}
-					}
-					ui.Row(c).FillWidth().Padding(6, 10).Radius(8).Background(subtleBg).Border(1, cardBorder).
-						AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-						ui.Text(c, fmt.Sprintf("%s  ·  %s  ·  AI: %s", p.DisplayName, repoDesc, emptyOr(p.AIProvider, "未知"))).
-							FontSize(11).TextColor(th.Text)
-						u.pill(c, statusTxt, dotColor, th.Dark)
+		if len(cards) == 0 {
+			ui.Box(c).FillWidth().Padding(14, 8).Radius(8).Center().Children(func() {
+				ui.Text(c, emptyText).FontSize(10.5).TextColor(th.TextMuted)
+			})
+			return
+		}
+
+		maxCards := 8
+		if len(cards) < maxCards {
+			maxCards = len(cards)
+		}
+		for _, item := range cards[:maxCards] {
+			card := item
+			ui.Column(c).FillWidth().Padding(8, 10).Radius(8).Background(cardBg).Border(1, cardBorder).Gap(5).Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+					ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
+						ui.Box(c).Size(24, 5).Radius(3).Background(card.labelColor)
+						ui.Text(c, card.labelText).FontSize(10).Bold().TextColor(card.labelColor)
 					})
-					break
+					if card.meta != "" {
+						ui.Text(c, card.meta).FontSize(9.5).TextColor(th.TextMuted)
+					}
+				})
+
+				ui.Text(c, truncateHead(card.title, 24)).FontSize(12).Bold().TextColor(th.Text)
+				ui.Text(c, truncateHead(card.branch, 28)).FontSize(10).TextColor(th.TextMuted)
+				ui.Text(c, truncateHead(card.summary, 52)).FontSize(11).TextColor(th.Text)
+
+				if len(card.liveLines) > 0 {
+					last := card.liveLines[len(card.liveLines)-1]
+					termBg := ui.RGBA(0, 0, 0, 0.26)
+					if !th.Dark {
+						termBg = ui.RGBA(0, 0, 0, 0.06)
+					}
+					ui.Box(c).FillWidth().Padding(4, 6).Radius(5).Background(termBg).Children(func() {
+						ui.Text(c, "> "+truncateHead(last, 32)).FontSize(9.5).TextColor(th.TextMuted)
+					})
 				}
-			}
+
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+					if card.fixPrompt != "" {
+						pText := card.fixPrompt
+						if ui.Button(c, "复制修复").Clicked() {
+							mygo.Clipboard.WriteText(pText)
+							u.showToast("已复制修复指令")
+						}
+					} else {
+						ui.Spacer(c)
+					}
+					ui.Row(c).Gap(3).AlignItems(ui.Center).Children(func() {
+						for _, m := range card.members {
+							ui.Box(c).Size(20, 20).Radius(10).Background(peerAvatarColor(m)).Center().Children(func() {
+								ui.Text(c, peerInitial(m)).FontSize(9.5).Bold().TextColor(ui.Hex("#FFFFFF"))
+							})
+						}
+					})
+				})
+			})
 		}
 	})
+}
 
-	// Section 2: Watched Projects (compact header + single-row cards)
-	ui.Column(c).FillWidth().Gap(6).Children(func() {
+func (u *appUI) renderProjectsTab(c *ui.Context, th *ui.Theme, st protocol.HubState, cfg config.Config, cardBg, cardBorder, subtleBg ui.Color) {
+	ui.Column(c).FillWidth().Gap(8).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
 			ui.Text(c, fmt.Sprintf("监听项目 (%d/%d)", countEnabledRepos(cfg.Repos), len(cfg.Repos))).
-				FontSize(11.5).Bold().TextColor(th.TextMuted)
+				FontSize(12).Bold().TextColor(th.TextMuted)
 			ui.Row(c).Gap(6).Children(func() {
 				if u.ag.YunxiaoAvailable() {
 					yxLabel := "从云效选择"
@@ -682,34 +810,15 @@ func (u *appUI) renderOverviewTab(c *ui.Context, th *ui.Theme, st protocol.HubSt
 			})
 		})
 
-		// Inline Yunxiao Codeup Repo Picker
 		if u.yxPickerOpen {
 			u.renderYunxiaoPicker(c, th, cfg, cardBg, cardBorder, subtleBg)
 		}
 
 		if len(cfg.Repos) == 0 {
-			ui.Column(c).FillWidth().Padding(14).Radius(9).Background(subtleBg).Border(1, cardBorder).
+			ui.Column(c).FillWidth().Padding(18).Radius(10).Background(subtleBg).Border(1, cardBorder).
 				AlignItems(ui.Center).Gap(6).Children(func() {
 				ui.Text(c, "尚未添加要监听的 Git 项目").FontSize(12.5).TextColor(th.Text)
-				ui.Text(c, "MeshBot 仅监听你显式添加的项目，不扫描系统其他目录").FontSize(11).TextColor(th.TextMuted)
-				if ui.PrimaryButton(c, "+ 添加第一个项目").Clicked() {
-					go func() {
-						paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-							Title:       "选择要监听的 Git 项目目录",
-							Directory:   true,
-							Multiple:    false,
-							ButtonLabel: "添加监听",
-						})
-						if err != nil || len(paths) == 0 {
-							return
-						}
-						if rc, err := u.ag.AddRepo(u.ctx, paths[0], true); err != nil {
-							u.showToast("添加失败: " + err.Error())
-						} else {
-							u.showToast("已添加项目 " + rc.Name)
-						}
-					}()
-				}
+				ui.Text(c, "点右上角「从云效选择」或「+ 本地项目」加入需要监听的项目").FontSize(11).TextColor(th.TextMuted)
 			})
 		} else {
 			ui.Column(c).FillWidth().Gap(8).Children(func() {
@@ -720,7 +829,6 @@ func (u *appUI) renderOverviewTab(c *ui.Context, th *ui.Theme, st protocol.HubSt
 					repoPeers := peersOnRepo(st.Peers, rc.RepoID, rc.Name)
 
 					ui.Column(c).FillWidth().Padding(10, 12).Radius(10).Background(cardBg).Border(1, cardBorder).Gap(6).Children(func() {
-						// Row 1: Project Title + Latest Task Verdict Badge + Controls
 						ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
 							ui.Row(c).Gap(7).AlignItems(ui.Center).Grow(1).Children(func() {
 								ui.Text(c, "项目: "+emptyOr(rc.Name, rc.Path)).FontSize(13).Bold().TextColor(th.Text)
@@ -759,7 +867,6 @@ func (u *appUI) renderOverviewTab(c *ui.Context, th *ui.Theme, st protocol.HubSt
 							})
 						})
 
-						// Row 2: Project Members Avatar Strip (like reference image 2)
 						if len(repoPeers) > 0 {
 							ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 								ui.Text(c, "协作成员:").FontSize(11).TextColor(th.TextMuted)
@@ -770,19 +877,14 @@ func (u *appUI) renderOverviewTab(c *ui.Context, th *ui.Theme, st protocol.HubSt
 							})
 						}
 
-						// Row 3: Latest Task / Review Summary right inside the card
 						if latestRev != nil {
 							summary := latestRev.Summary
 							if latestRev.Status == protocol.ReviewRunning && latestRev.Stage != "" {
 								summary = latestRev.Stage
 							}
-							meta := ""
-							if latestRev.DurationMs > 0 {
-								meta = fmt.Sprintf(" (%.1fs)", float64(latestRev.DurationMs)/1000)
-							}
-							ui.Text(c, truncateHead(summary, 74)+meta).FontSize(11.5).TextColor(th.TextMuted)
+							ui.Text(c, truncateHead(summary, 78)).FontSize(11.5).TextColor(th.TextMuted)
 						} else {
-							ui.Text(c, truncatePath(rc.Path, 64)).FontSize(10.5).TextColor(th.TextMuted)
+							ui.Text(c, truncatePath(rc.Path, 70)).FontSize(10.5).TextColor(th.TextMuted)
 						}
 
 						if rc.YunxiaoRepoID > 0 && u.yxBranchRepo == rc.YunxiaoRepoID {
