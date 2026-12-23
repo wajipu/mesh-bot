@@ -1607,6 +1607,13 @@ func (a *Agent) handleIncomingSnapshot(ctx context.Context, incoming protocol.Ch
 		return
 	}
 
+	// Skip completely when both developers are on identical code (same fingerprint or same commit with no dual WIP)
+	if (incoming.Fingerprint != "" && incoming.Fingerprint == localState.Fingerprint) ||
+		(incoming.HeadCommit != "" && incoming.HeadCommit == localState.HeadCommit && (!incoming.IsWIP || !localState.IsDirty)) {
+		a.addLog("⏭ 与 %s (%s) 代码一致，跳过重复冲突检测", incoming.DisplayName, incoming.Branch)
+		return
+	}
+
 	reportID := newID("conf")
 	start := time.Now()
 	prov := runner.ResolvedProvider()

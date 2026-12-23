@@ -227,6 +227,21 @@ func InspectRepo(ctx context.Context, repoPath string, overrideRepoID, overrideN
 }
 
 func findBaseCommit(ctx context.Context, repoPath, headCommit string) string {
+	// Prefer the current branch's own upstream tracking ref (e.g. origin/feature/huifu-integration)
+	// when colleagues collaborate on the same shared branch, so diffs only include each developer's
+	// own unpushed commits & local WIP instead of 200+ already-shared commits from master!
+	if up, err := runGit(ctx, repoPath, "rev-parse", "--verify", "--quiet", "@{upstream}"); err == nil {
+		up = strings.TrimSpace(up)
+		if up != "" {
+			if mb, err := runGit(ctx, repoPath, "merge-base", "HEAD", up); err == nil {
+				mb = strings.TrimSpace(mb)
+				if mb != "" {
+					return mb
+				}
+			}
+		}
+	}
+
 	candidates := []string{"origin/main", "origin/master", "main", "master"}
 	for _, ref := range candidates {
 		if _, err := runGit(ctx, repoPath, "rev-parse", "--verify", "--quiet", ref); err == nil {
@@ -254,18 +269,42 @@ func CheckTextConflicts(ctx context.Context, localRepoPath string, localState *R
 	if strings.TrimSpace(incoming.Diff) == "" {
 		return nil, nil
 	}
+	// Identical snapshot fingerprint -> identical code, zero conflict
+	if incoming.Fingerprint != "" && incoming.Fingerprint == localState.Fingerprint {
+		return nil, nil
+	}
+	// Same commit and at most one side has uncommitted WIP -> zero conflict
+	if incoming.HeadCommit != "" && incoming.HeadCommit == localState.HeadCommit && (!incoming.IsWIP || !localState.IsDirty) {
+		return nil, nil
+	}
+	// If both working trees are clean and one commit is a direct ancestor of the other (fast-forward), zero conflict
+	if !localState.IsDirty && !incoming.IsWIP && incoming.HeadCommit != "" && localState.HeadCommit != "" {
+		if _, err := runGit(ctx, localRepoPath, "merge-base", "--is-ancestor", incoming.HeadCommit, localState.HeadCommit); err == nil {
+			return nil, nil
+		}
+		if _, err := runGit(ctx, localRepoPath, "merge-base", "--is-ancestor", localState.HeadCommit, incoming.HeadCommit); err == nil {
+			return nil, nil
+		}
+	}
 
 	// Fast-path: if incoming's HeadCommit is already present in local git object store and
 	// local working tree is clean, we can use `git merge-tree --write-tree` directly in memory!
-	if !localState.IsDirty && incoming.HeadCommit != "" {
+	if !localState.IsDirty && !incoming.IsWIP && incoming.HeadCommit != "" {
 		if _, err := runGit(ctx, localRepoPath, "cat-file", "-e", incoming.HeadCommit+"^{commit}"); err == nil {
 			return checkWithMergeTree(ctx, localRepoPath, localState.HeadCommit, incoming.HeadCommit)
 		}
 	}
 
 	// General zero-pollution path (works for unpushed commits + uncommitted WIP):
+	// If local already contains incoming's HeadCommit and incoming has no WIP, nothing new to apply.
+	if !incoming.IsWIP && incoming.HeadCommit != "" {
+		if _, err := runGit(ctx, localRepoPath, "merge-base", "--is-ancestor", incoming.HeadCommit, localState.HeadCommit); err == nil {
+			return nil, nil
+		}
+	}
+
 	// Create an isolated detached temp worktree at HEAD, mirror dirty files into it,
-	// and test applying the incoming patch with `git apply --check`.
+	// and test applying the incoming patch with `git apply --check --3way`.
 	tmpDir, err := os.MkdirTemp("", "mesh-bot-check-*")
 	if err != nil {
 		return fallbackFileOverlap(localState.ChangedFiles, incoming.ChangedFiles), err
@@ -306,8 +345,8 @@ func CheckTextConflicts(ctx context.Context, localRepoPath string, localState *R
 		return nil, err
 	}
 
-	// Run `git apply --check` to detect textual patch conflicts against local state + WIP
-	cmd := exec.CommandContext(ctx, "git", "apply", "--check", "--verbose", patchFile)
+	// Run `git apply --check --3way` so already-identical hunks don't produce false-positive conflicts
+	cmd := exec.CommandContext(ctx, "git", "-c", "core.quotepath=false", "apply", "--check", "--3way", "--verbose", patchFile)
 	cmd.Dir = tmpDir
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
