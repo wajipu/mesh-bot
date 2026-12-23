@@ -968,7 +968,7 @@ func matchRepoLocalPath(repo Repository, index map[string]string) (string, bool)
 }
 
 func yunxiaoShortKey(norm string) string {
-	// e.g. codeup.aliyun.com/63043643cb9d006848793bd7/public/flutter/zservice -> yunxiao:63043643cb9d006848793bd7/zservice
+	// e.g. codeup.aliyun.com/<org-id>/group/sub/repo -> yunxiao:<org-id>/repo
 	if !strings.HasPrefix(norm, "codeup.aliyun.com/") {
 		return ""
 	}
