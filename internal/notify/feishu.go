@@ -543,9 +543,10 @@ func (c *FeishuClient) ReplyInThread(ctx context.Context, rootMessageID, markdow
 	return fmt.Errorf("当前通道不支持话题回复（请启用 lark-cli 或飞书企业机器人）")
 }
 
-// SendConflictCard pushes a cross-peer conflict as a clean native Feishu Topic
-// (root post summarizing the conflict pair + immediate thread reply with L1/L2 details & fix direction).
-func (c *FeishuClient) SendConflictCard(ctx context.Context, rep protocol.ConflictReport) error {
+// SendConflictCard pushes a cross-peer conflict as a clean native Feishu Topic.
+// If existingThreadID is provided, it replies concisely inside that existing thread instead of creating a new top-level topic.
+// Returns the topic root message_id (om_xxx).
+func (c *FeishuClient) SendConflictCard(ctx context.Context, rep protocol.ConflictReport, existingThreadID string) (string, error) {
 	kindLabel := "文本合并冲突"
 	switch rep.Status {
 	case protocol.ConflictSemantic:
@@ -594,14 +595,21 @@ func (c *FeishuClient) SendConflictCard(ctx context.Context, rep protocol.Confli
 		detailText = "请两位队友直接在本话题内对齐处理。"
 	}
 
+	if tid := strings.TrimSpace(existingThreadID); tid != "" {
+		upd := fmt.Sprintf("🔄 冲突复检更新（%s）：%s\n%s", kindLabel, rep.Summary, detailText)
+		if err := c.ReplyInThread(ctx, tid, upd); err == nil {
+			return tid, nil
+		}
+	}
+
 	rootID, err := c.sendTopicPostReturningID(ctx, title, rootBody, mdForCLI)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if rootID != "" {
 		_ = c.ReplyInThread(ctx, rootID, detailText)
 	}
-	return nil
+	return rootID, nil
 }
 
 // SendNeedsDecisionCard pushes a team-alignment topic when a commit needs architectural/contract decision.

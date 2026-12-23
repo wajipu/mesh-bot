@@ -37,10 +37,13 @@ type Hub struct {
 	conflicts      []protocol.ConflictReport
 	threadMessages []protocol.ThreadMessage
 	subscribers    map[*sseClient]struct{}
-	feishu       *notify.FeishuClient
-	feishuCancel context.CancelFunc
-	notifiedIDs  map[string]bool
-	teamSettings protocol.TeamSettings
+	feishu           *notify.FeishuClient
+	feishuCancel     context.CancelFunc
+	notifiedIDs      map[string]bool
+	conflictThreads  map[string]string    // canonical pairKey -> Feishu topic root message_id
+	conflictLastSent map[string]time.Time // canonical pairKey -> last Feishu notification time
+	reviewLastSent   map[string]time.Time // repo|peer|branch -> last needs_decision notification time
+	teamSettings     protocol.TeamSettings
 
 	server *http.Server
 }
@@ -50,8 +53,11 @@ func New() *Hub {
 	return &Hub{
 		peers:       make(map[string]*protocol.PeerInfo),
 		snapshots:   make(map[string]protocol.ChangeSnapshot),
-		subscribers: make(map[*sseClient]struct{}),
-		notifiedIDs: make(map[string]bool),
+		subscribers:      make(map[*sseClient]struct{}),
+		notifiedIDs:      make(map[string]bool),
+		conflictThreads:  make(map[string]string),
+		conflictLastSent: make(map[string]time.Time),
+		reviewLastSent:   make(map[string]time.Time),
 	}
 }
 
@@ -213,6 +219,20 @@ func (h *Hub) Shutdown(ctx context.Context) error {
 }
 
 var hubIssueKeyRe = regexp.MustCompile(`\b([A-Z]{2,8}-\d+)\b`)
+
+func canonicalConflictPairKey(rep protocol.ConflictReport) string {
+	a, b := rep.SourcePeerID, rep.TargetPeerID
+	if a == "" {
+		a = rep.SourceName
+	}
+	if b == "" {
+		b = rep.TargetName
+	}
+	if a > b {
+		a, b = b, a
+	}
+	return rep.RepoID + "|" + a + "|" + b
+}
 
 // RecordThreadMessage links an incoming Feishu group/thread message to its task card
 // and broadcasts it to all connected peers.
@@ -562,9 +582,14 @@ func (h *Hub) handlePublishReview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	fc := h.feishu
-	shouldNotify := fc != nil && fc.ShouldNotifyReview(rep) && !h.notifiedIDs[rep.ReportID]
-	if shouldNotify {
-		h.notifiedIDs[rep.ReportID] = true
+	revKey := rep.RepoID + "|" + rep.PeerID + "|" + rep.Branch
+	shouldNotify := false
+	if fc != nil && fc.ShouldNotifyReview(rep) && !h.notifiedIDs[rep.ReportID] {
+		if time.Since(h.reviewLastSent[revKey]) >= 30*time.Minute {
+			h.notifiedIDs[rep.ReportID] = true
+			h.reviewLastSent[revKey] = time.Now()
+			shouldNotify = true
+		}
 	}
 	h.mu.Unlock()
 
@@ -615,18 +640,34 @@ func (h *Hub) handlePublishConflict(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	fc := h.feishu
-	shouldNotify := fc != nil && fc.ShouldNotifyConflict(rep) && !h.notifiedIDs[rep.ReportID]
-	if shouldNotify {
-		h.notifiedIDs[rep.ReportID] = true
+	pairKey := canonicalConflictPairKey(rep)
+	existingThread := h.conflictThreads[pairKey]
+	shouldNotify := false
+	if fc != nil && fc.ShouldNotifyConflict(rep) && !h.notifiedIDs[rep.ReportID] {
+		lastSent := h.conflictLastSent[pairKey]
+		// Strict anti-spam: at most 1 Feishu alert per (repo, peer pair) every 30 minutes,
+		// and subsequent alerts ALWAYS reply inside the existing topic thread (never spam new topics).
+		if lastSent.IsZero() || time.Since(lastSent) >= 30*time.Minute {
+			h.notifiedIDs[rep.ReportID] = true
+			h.conflictLastSent[pairKey] = time.Now()
+			shouldNotify = true
+		}
 	}
 	h.mu.Unlock()
 
 	if shouldNotify {
-		go func(c protocol.ConflictReport) {
-			if err := fc.SendConflictCard(context.Background(), c); err != nil {
+		go func(c protocol.ConflictReport, pk, tid string) {
+			rootID, err := fc.SendConflictCard(context.Background(), c, tid)
+			if err != nil {
 				log.Printf("[hub] feishu notify conflict failed: %v", err)
+				return
 			}
-		}(rep)
+			if rootID != "" && tid == "" {
+				h.mu.Lock()
+				h.conflictThreads[pk] = rootID
+				h.mu.Unlock()
+			}
+		}(rep, pairKey, existingThread)
 	}
 
 	h.broadcast(protocol.HubEvent{

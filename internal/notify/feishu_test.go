@@ -61,7 +61,7 @@ func TestFeishuRoutingAndSignedCard(t *testing.T) {
 	if !client.ShouldNotifyConflict(rep) {
 		t.Fatal("text_conflict should notify Feishu")
 	}
-	if err := client.SendConflictCard(context.Background(), rep); err != nil {
+	if _, err := client.SendConflictCard(context.Background(), rep, ""); err != nil {
 		t.Fatalf("SendConflictCard failed: %v", err)
 	}
 	if received["msg_type"] != "interactive" {
