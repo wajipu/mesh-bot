@@ -5,9 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -25,11 +28,13 @@ var (
 type CheckResult struct {
 	CurrentVersion string
 	CurrentCommit  string
+	LatestVersion  string
 	LatestCommit   string
 	BehindCount    int
 	HasUpdate      bool
 	Summary        string
 	RepoDir        string
+	DownloadURL    string
 	Mode           string // "git" or "release"
 }
 
@@ -131,58 +136,83 @@ func checkGitHubRelease(ctx context.Context) (*CheckResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	ghPath, err := exec.LookPath("gh")
+	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", GitHubRepo)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "MeshBot/"+Version)
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("检查 GitHub Release 失败: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
 		return &CheckResult{
 			CurrentVersion: Version,
 			CurrentCommit:  CommitSHA,
 			HasUpdate:      false,
-			Summary:        "未检测到本地 Git 仓库，请通过 GitHub 拉取最新代码更新",
+			Summary:        "暂无已发布的 Release 版本",
 			Mode:           "release",
 		}, nil
 	}
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("GitHub Release API 返回 %d", resp.StatusCode)
+	}
 
-	out, err := runCmd(ctx, "", ghPath, "api", "repos/"+GitHubRepo+"/commits/main")
-	if err != nil {
-		return nil, fmt.Errorf("查询 GitHub 失败: %w", err)
+	var rel struct {
+		TagName string `json:"tag_name"`
+		Name    string `json:"name"`
+		Assets  []struct {
+			Name               string `json:"name"`
+			BrowserDownloadURL string `json:"browser_download_url"`
+		} `json:"assets"`
 	}
-	var payload struct {
-		SHA    string `json:"sha"`
-		Commit struct {
-			Message string `json:"message"`
-		} `json:"commit"`
-	}
-	if err := json.Unmarshal([]byte(out), &payload); err != nil {
+	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
 		return nil, err
 	}
-	short := payload.SHA
-	if len(short) > 7 {
-		short = short[:7]
+
+	wantAsset := fmt.Sprintf("MeshBot-darwin-%s.zip", runtime.GOARCH)
+	dlURL := ""
+	for _, a := range rel.Assets {
+		if a.Name == wantAsset {
+			dlURL = a.BrowserDownloadURL
+			break
+		}
 	}
-	hasUpdate := CommitSHA != "" && CommitSHA != "dev" && short != "" && short != CommitSHA
-	summary := fmt.Sprintf("已是最新版本 (%s)", short)
+
+	curVer := strings.TrimPrefix(strings.TrimSpace(Version), "v")
+	latestVer := strings.TrimPrefix(strings.TrimSpace(rel.TagName), "v")
+	hasUpdate := latestVer != "" && latestVer != curVer
+
+	summary := fmt.Sprintf("已是最新版本 (v%s)", curVer)
 	if hasUpdate {
-		firstLine := strings.Split(payload.Commit.Message, "\n")[0]
-		summary = fmt.Sprintf("GitHub 有新提交 %s：%s", short, firstLine)
+		summary = fmt.Sprintf("发现新版本 %s，点击「立即更新」自动下载安装", rel.TagName)
 	}
 	return &CheckResult{
 		CurrentVersion: Version,
 		CurrentCommit:  CommitSHA,
-		LatestCommit:   short,
+		LatestVersion:  rel.TagName,
+		LatestCommit:   rel.TagName,
 		HasUpdate:      hasUpdate,
 		Summary:        summary,
+		DownloadURL:    dlURL,
 		Mode:           "release",
 	}, nil
 }
 
-// ApplyAndScheduleRestart pulls latest main, rebuilds MeshBot.app, and schedules a detached relaunch.
-// Caller should quit the current app immediately after receiving nil error.
+// ApplyAndScheduleRestart updates MeshBot.app (either via local git rebuild or direct GitHub Release zip download)
+// and schedules a detached relaunch. Caller should quit the current app immediately after receiving nil error.
 func ApplyAndScheduleRestart(ctx context.Context) error {
-	repoDir := ResolveRepoDir()
-	if repoDir == "" {
-		return fmt.Errorf("未找到本地 mesh-bot 源码仓库，无法自动重新编译；请手动 git pull 后运行 ./scripts/build-app.sh")
+	if repoDir := ResolveRepoDir(); repoDir != "" {
+		return applyFromGit(ctx, repoDir)
 	}
+	return applyFromRelease(ctx)
+}
 
+func applyFromGit(ctx context.Context, repoDir string) error {
 	buildCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 
@@ -196,8 +226,86 @@ func ApplyAndScheduleRestart(ctx context.Context) error {
 	}
 
 	appBundle := filepath.Join(repoDir, "dist", "MeshBot.app")
-	// Spawn a detached relauncher that waits for current process to exit, then opens the rebuilt app
 	relaunch := exec.Command("sh", "-c", fmt.Sprintf("sleep 1.2 && open -n %q", appBundle))
+	if err := relaunch.Start(); err != nil {
+		return fmt.Errorf("拉起新版失败: %w", err)
+	}
+	return nil
+}
+
+func applyFromRelease(ctx context.Context) error {
+	res, err := checkGitHubRelease(ctx)
+	if err != nil {
+		return err
+	}
+	if res.DownloadURL == "" {
+		return fmt.Errorf("最新版本 %s 未找到 %s 安装包", res.LatestVersion, runtime.GOARCH)
+	}
+
+	// Locate current .app bundle (e.g. /Applications/MeshBot.app)
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	appBundle := ""
+	cur := filepath.Dir(exe)
+	for i := 0; i < 4; i++ {
+		if strings.HasSuffix(cur, ".app") {
+			appBundle = cur
+			break
+		}
+		cur = filepath.Dir(cur)
+	}
+	if appBundle == "" {
+		appBundle = "/Applications/MeshBot.app"
+	}
+
+	dlCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+
+	tmpDir, err := os.MkdirTemp("", "meshbot-update-*")
+	if err != nil {
+		return err
+	}
+	zipPath := filepath.Join(tmpDir, "MeshBot.zip")
+
+	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, res.DownloadURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", "MeshBot/"+Version)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("下载更新包失败: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("下载更新包返回 HTTP %d", resp.StatusCode)
+	}
+	f, err := os.Create(zipPath)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(f, resp.Body); err != nil {
+		f.Close()
+		return fmt.Errorf("写入更新包失败: %w", err)
+	}
+	f.Close()
+
+	extractDir := filepath.Join(tmpDir, "extracted")
+	if _, err := runCmd(dlCtx, "", "ditto", "-xk", zipPath, extractDir); err != nil {
+		return fmt.Errorf("解压更新包失败: %w", err)
+	}
+	newApp := filepath.Join(extractDir, "MeshBot.app")
+	if _, err := os.Stat(newApp); err != nil {
+		return fmt.Errorf("更新包内未找到 MeshBot.app")
+	}
+	_, _ = runCmd(dlCtx, "", "xattr", "-dr", "com.apple.quarantine", newApp)
+
+	// Detached swap & relaunch after current process exits
+	script := fmt.Sprintf("sleep 1.2 && rm -rf %q && mv %q %q && rm -rf %q && open -n %q",
+		appBundle, newApp, appBundle, tmpDir, appBundle)
+	relaunch := exec.Command("sh", "-c", script)
 	if err := relaunch.Start(); err != nil {
 		return fmt.Errorf("拉起新版失败: %w", err)
 	}
