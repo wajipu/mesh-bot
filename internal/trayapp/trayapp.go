@@ -909,11 +909,24 @@ func (u *appUI) renderKanbanTab(c *ui.Context, th *ui.Theme, st protocol.HubStat
 		})
 	}
 
-	// 5. Deduplicate self-alias avatars & mark superseded historical replies per (botOwner, botTag),
+	// 5. Strict global project/stage code filter + deduplicate self-alias avatars + mark superseded replies,
 	//    then partition task cards into 3 Kanban columns using ONLY each Bot's latest verdict.
+	activeStage := strings.TrimSpace(u.ag.StageFilter())
+	stageLower := strings.ToLower(activeStage)
+
 	var todoCards, doingCards, doneCards []*taskCard
 	for _, key := range taskOrder {
 		tc := taskMap[key]
+
+		// Strictly isolate Kanban cards to the global project/stage code so unrelated tasks never mix in
+		if stageLower != "" {
+			matched := strings.Contains(strings.ToLower(tc.issueTitle), stageLower) ||
+				strings.Contains(strings.ToLower(tc.issueKey), stageLower) ||
+				strings.Contains(strings.ToLower(tc.branch), stageLower)
+			if !matched {
+				continue
+			}
+		}
 
 		// Collapse current user's Yunxiao name + Git/DisplayName alias into one avatar
 		if ident.YunxiaoName != "" && len(tc.members) > 1 {
@@ -975,7 +988,7 @@ func (u *appUI) renderKanbanTab(c *ui.Context, th *ui.Theme, st protocol.HubStat
 		}
 	}
 
-	// Compact Stage-Filter + Identity Bar above the 3 Kanban columns
+	// Compact Global Project-Code Badge + Identity Bar above the 3 Kanban columns
 	idParts := []string{}
 	if ident.YunxiaoName != "" {
 		idParts = append(idParts, ident.YunxiaoName)
@@ -984,23 +997,13 @@ func (u *appUI) renderKanbanTab(c *ui.Context, th *ui.Theme, st protocol.HubStat
 		idParts = append(idParts, "Git:"+ident.GitName)
 	}
 	idLabel := emptyOr(strings.Join(idParts, " · "), cfg.DisplayName)
-
-	applyStageFilter := func() {
-		u.ag.SetStageFilter(u.stageFilterDraft)
-		go u.syncIdentityAndIssues()
-		u.showToast("已按阶段编号「" + u.ag.StageFilter() + "」过滤看板任务")
-	}
+	totalShown := len(todoCards) + len(doingCards) + len(doneCards)
 
 	ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
-		ui.Row(c).Gap(6).AlignItems(ui.Center).Grow(1).Children(func() {
-			ui.Text(c, "阶段编号:").FontSize(11).Bold().TextColor(th.TextMuted)
-			inp := ui.TextInput(c, &u.stageFilterDraft).Placeholder("[MeshBot] / M7 / 迭代编号").Width(170)
-			if inp.Submitted() {
-				applyStageFilter()
-			}
-			if ui.Button(c, "过滤").Clicked() {
-				applyStageFilter()
-			}
+		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "项目编号:").FontSize(11).TextColor(th.TextMuted)
+			u.pill(c, activeStage, ui.Hex("#AF52DE"), th.Dark)
+			ui.Text(c, fmt.Sprintf("(%d 项)", totalShown)).FontSize(10.5).TextColor(th.TextMuted)
 			if u.ag.YunxiaoAvailable() {
 				syncTxt := "同步"
 				if syncing {
@@ -1008,11 +1011,14 @@ func (u *appUI) renderKanbanTab(c *ui.Context, th *ui.Theme, st protocol.HubStat
 				}
 				if ui.Button(c, syncTxt).Clicked() && !syncing {
 					go u.syncIdentityAndIssues()
-					u.showToast("正在同步当前阶段云效任务...")
+					u.showToast("正在按全局编号「" + activeStage + "」同步任务...")
 				}
 			}
+			if ui.Button(c, "更改编号").Clicked() {
+				u.activeTab = 4
+			}
 		})
-		ui.Text(c, fmt.Sprintf("👤 %s · 命中 %d 项", idLabel, len(stageItems))).FontSize(10.5).TextColor(th.TextMuted)
+		ui.Text(c, "👤 "+idLabel).FontSize(10.5).TextColor(th.TextMuted)
 	})
 
 	// 3-Column Trello-style Kanban Board
@@ -2015,6 +2021,32 @@ func (u *appUI) renderLogsTab(c *ui.Context, th *ui.Theme, st protocol.HubState,
 }
 
 func (u *appUI) renderSettingsTab(c *ui.Context, th *ui.Theme, cfg config.Config, cardBg, cardBorder ui.Color) {
+	if !u.stageFilterInit {
+		u.stageFilterDraft = u.ag.StageFilter()
+		u.stageFilterInit = true
+	}
+	saveStageCode := func() {
+		u.ag.SetStageFilter(u.stageFilterDraft)
+		u.stageFilterDraft = u.ag.StageFilter()
+		go u.syncIdentityAndIssues()
+		u.showToast("已保存全局项目编号「" + u.stageFilterDraft + "」并刷新看板")
+	}
+
+	u.sectionHeader(c, th, "全局项目编号（看板隔离过滤）", "", nil)
+	ui.Column(c).FillWidth().Padding(10, 12).Radius(10).Background(cardBg).Border(1, cardBorder).Gap(6).Children(func() {
+		ui.Text(c, "看板只展示包含此编号的云效工单与任务卡，MCP 建单也会自动带上此前缀，避免混入其他项目/旧迭代工单。").
+			FontSize(11).TextColor(th.TextMuted)
+		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+			inp := ui.TextInput(c, &u.stageFilterDraft).Placeholder("如 [MeshBot] / M7 / SPRINT-12").Grow(1)
+			if inp.Submitted() {
+				saveStageCode()
+			}
+			if ui.PrimaryButton(c, "保存并同步").Clicked() {
+				saveStageCode()
+			}
+		})
+	})
+
 	u.sectionHeader(c, th, "处理策略", "", nil)
 	ui.Column(c).FillWidth().Padding(4, 12).Radius(10).Background(cardBg).Border(1, cardBorder).Children(func() {
 		u.switchRow(c, th, "自动单人代码自检", "commit 后由本机 AI CLI 审查", cfg.AutoSelfReview, func() {
