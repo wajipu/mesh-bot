@@ -962,6 +962,10 @@ func (a *Agent) handleHubEvent(ctx context.Context, evtType protocol.HubEventTyp
 		}
 		go a.handleIncomingSnapshot(ctx, snap)
 
+	case protocol.EventRecheckRequest:
+		a.addLog("🔄 收到 Hub/飞书触发的全员重新检测指令，正在重新扫描本地项目...")
+		go a.TriggerAllReviews(ctx)
+
 	case protocol.EventReviewReport:
 		var rep protocol.ReviewReport
 		if err := json.Unmarshal(payload, &rep); err != nil {

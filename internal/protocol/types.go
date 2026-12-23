@@ -139,6 +139,7 @@ const (
 	EventSnapshotBroadcast HubEventType = "snapshot_broadcast"
 	EventReviewReport      HubEventType = "review_report"
 	EventConflictReport    HubEventType = "conflict_report"
+	EventRecheckRequest    HubEventType = "recheck_request"
 	EventNotification      HubEventType = "notification"
 )
 

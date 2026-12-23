@@ -74,22 +74,15 @@ func (h *Hub) SetFeishu(client *notify.FeishuClient) {
 	h.mu.Unlock()
 }
 
-// BroadcastAllSnapshots re-broadcasts all cached snapshots to online peers for re-check.
+// BroadcastAllSnapshots instructs all online MeshBot agents to freshly re-scan their
+// local repositories (latest commits + WIP) and publish fresh snapshots for conflict checks.
 func (h *Hub) BroadcastAllSnapshots() int {
-	h.mu.RLock()
-	snaps := make([]protocol.ChangeSnapshot, 0, len(h.snapshots))
-	for _, s := range h.snapshots {
-		snaps = append(snaps, s)
-	}
-	h.mu.RUnlock()
-	for _, snap := range snaps {
-		h.broadcast(protocol.HubEvent{
-			Type:      protocol.EventSnapshotBroadcast,
-			Timestamp: time.Now().UTC(),
-			Payload:   snap,
-		}, snap.PeerID)
-	}
-	return len(snaps)
+	notified := h.broadcast(protocol.HubEvent{
+		Type:      protocol.EventRecheckRequest,
+		Timestamp: time.Now().UTC(),
+		Payload:   map[string]any{"source": "hub"},
+	}, "")
+	return notified
 }
 
 // ResolveConflict marks a conflict report as resolved/clean after team confirmation in Feishu.
@@ -532,22 +525,8 @@ func (h *Hub) handleCheckAll(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	h.mu.RLock()
-	snaps := make([]protocol.ChangeSnapshot, 0, len(h.snapshots))
-	for _, s := range h.snapshots {
-		snaps = append(snaps, s)
-	}
-	h.mu.RUnlock()
-
-	for _, snap := range snaps {
-		h.broadcast(protocol.HubEvent{
-			Type:      protocol.EventSnapshotBroadcast,
-			Timestamp: time.Now().UTC(),
-			Payload:   snap,
-		}, snap.PeerID)
-	}
-
-	writeJSON(w, http.StatusOK, map[string]any{"broadcasted": len(snaps)})
+	notified := h.BroadcastAllSnapshots()
+	writeJSON(w, http.StatusOK, map[string]any{"notified_peers": notified})
 }
 
 func (h *Hub) broadcast(evt protocol.HubEvent, excludePeerID string) int {

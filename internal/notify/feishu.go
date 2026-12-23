@@ -187,7 +187,7 @@ func (c *FeishuClient) handleCardAction(event *callback.CardActionTriggerEvent, 
 			count = cb.TriggerRecheck()
 		}
 		return &callback.CardActionTriggerResponse{
-			Toast: &callback.Toast{Type: "info", Content: fmt.Sprintf("已触发全员重新冲突检测（%d 份快照）", count)},
+			Toast: &callback.Toast{Type: "info", Content: fmt.Sprintf("已通知 %d 位在线队友的 MeshBot 重新扫描最新代码", count)},
 		}, nil
 
 	case "approve_decision":
@@ -248,8 +248,8 @@ func (c *FeishuClient) handleMessage(ctx context.Context, event *larkim.P2Messag
 		if cb.TriggerRecheck != nil {
 			count = cb.TriggerRecheck()
 		}
-		return c.sendCardToChat(ctx, chatID, "🔄 已触发全员冲突重检", "blue",
-			fmt.Sprintf("Hub 已向所有在线队友重新广播 **%d** 份最新快照，如有冲突将自动推送到本群。", count), nil)
+		return c.sendCardToChat(ctx, chatID, "🔄 已触发全员最新代码重检", "blue",
+			fmt.Sprintf("Hub 已通知 **%d** 位在线队友的 MeshBot 重新扫描本地仓库（含最新 commit / WIP），如有冲突将自动推送到本群。", count), nil)
 
 	case strings.Contains(text, "状态") || strings.Contains(text, "status") || strings.Contains(text, "冲突") || strings.Contains(text, "在线"):
 		summary := "当前暂无在线节点"
