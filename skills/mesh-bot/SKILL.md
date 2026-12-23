@@ -24,23 +24,32 @@ curl -sS http://127.0.0.1:19820/api/v1/state
 - 拿到 `conflicts` 中 `status` 为 `text_conflict` / `semantic_conflict` / `both` 的条目后，优先向用户指出**冲突队友、分支、具体文件/接口**，并结合 `fix_prompt` 直接提出或执行适配方案。
 - 拿到 `reviews` 中 `status` 为 `issues`（需修改）或 `needs_decision`（需拍板）的条目后，逐项定位修复或请用户拍板。
 
-## 2. 异步 MCP Server 与原会话恢复（推荐接入本地 Agent）
+## 2. MCP Server 与团队标准闭环（推荐接入本地 Agent）
 
-MeshBot 内置纯 Go stdio MCP Server（默认所有触发类工具均为**异步秒返 `wait=false`**，不阻塞 Agent 当前轮次）：
+MeshBot 内置纯 Go stdio MCP Server（运行 `./scripts/install-team.sh` 可一键注册到 Antigravity / Claude Code / Codex 并写入全局规则）：
 
 ```json
 {
   "mcpServers": {
     "mesh-bot": {
-      "command": "/Users/wajipu/Documents/company_project/mesh-bot/bin/mesh-bot",
+      "command": "/path/to/mesh-bot/dist/MeshBot.app/Contents/MacOS/mesh-bot",
       "args": ["mcp"]
     }
   }
 }
 ```
 
-- 暴露工具：`mesh_status`、`mesh_review_local(repo_path, agent_session, wait=false)`、`mesh_check_conflicts(wait=false)`、`mesh_trigger_autofix(report_id)`、`mesh_resolve_conflict(report_id)`。
-- 传入 `agent_session`（如 `agy:<id>` / `claude:<id>` / `codex:<id>`）后，`auto_fix` Loop 会优先 `resume` 原会话上下文原地修复，失败时自动兜底新开本地 CLI。
+- 暴露 9 个工具：
+  - `mesh_review_local(repo_path, agent_session, wait=true)`：触发本机自检与跨人护盘，`wait=true` 时等待最长 180s 并返回精简结构化结论（`verdict: PASS / CHANGES_REQUESTED / NEEDS_DECISION`、`findings`、`fix_prompt`、`conflicts`），自动向已关联云效工单写审查评论。
+  - `mesh_create_mr(repo_path, target_branch, title, description)`：审查 `PASS` 且无冲突后向云效开发分支创建合并请求（自动关联工单），**创建后暂停，绝不自动合并**。
+  - `mesh_status` / `mesh_check_conflicts` / `mesh_resolve_conflict` / `mesh_trigger_autofix`
+  - `mesh_create_issue`（仅用户明确要求建单时使用）/ `mesh_update_issue_stage` / `mesh_unlink_issue`
+
+标准团队协同流程：
+1. 默认**不自动建单**，复用仓库已绑定的云效工单；
+2. 提交 commit / WIP 后调用 `mesh_review_local(..., wait=true)`；
+3. 若返回 `CHANGES_REQUESTED`，把 `findings` 与 `fix_prompt` 返回给用户转交对应开发 Agent 修复，修完提交后复审；
+4. 若返回 `PASS` 且无跨人冲突，调用 `mesh_create_mr` 向开发分支提 MR 后暂停等待人工合并。
 
 ## 3. 手动触发自检与全员碰撞
 

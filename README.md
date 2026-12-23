@@ -57,13 +57,21 @@ go build -o bin/mesh-bot ./cmd/mesh-bot
 ./bin/mesh-bot trigger
 ```
 
-## 安装 Agent Skill
+## 内网队友 30 秒一键安装（推荐）
 
-让本机的 AI 编程助手（Antigravity / Claude Code / Codex 等）直接学会使用和查询 MeshBot：
+只需克隆本仓库并执行一键安装脚本，即可自动完成：**编译 `MeshBot.app` + 安装 Skill + 注册 `mesh-bot` MCP + 写入全局协同规则（Antigravity / Claude Code / Codex）+ 自动发现局域网 Hub**：
 
 ```bash
-./scripts/install-skill.sh
+git clone https://github.com/wajipu/mesh-bot.git
+cd mesh-bot
+./scripts/install-team.sh
+open dist/MeshBot.app
 ```
 
-Skill 源文件位于 [skills/mesh-bot/SKILL.md](skills/mesh-bot/SKILL.md)。
+> 局域网内打开 `MeshBot.app` 后会自动通过 UDP `:19819` 发现队长机的内网 Hub，无需手动填 IP；也可点击状态栏 **「项目」→「从云效选择」** 一键勾选本机已有仓库。
+
+### 规则与 Skill 文件
+- 全局团队规则模板：[rules/MESH_BOT_RULE.md](rules/MESH_BOT_RULE.md)（暂不自动建单 → 提交 WIP/commit 审查并自动评论云效工单 → 返回修复项交给开发 Agent → `PASS` 后向开发分支提 MR 即暂停）
+- Agent Skill 源文件：[skills/mesh-bot/SKILL.md](skills/mesh-bot/SKILL.md)
+- 仅安装 Skill：`./scripts/install-skill.sh`
 
