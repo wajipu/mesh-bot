@@ -530,9 +530,33 @@ func buildMenu(ctx context.Context, ag *agent.Agent, st protocol.HubState) *mygo
 				ag.UpdatePolicy(func(c *config.Config) { c.EnableWIPWatch = !c.EnableWIPWatch })
 			},
 		},
+		{
+			Label:    "飞书群推送多人协调 (冲突 / 需拍板)",
+			Type:     mygo.MenuItemCheckbox,
+			Checked:  cfg.Feishu.Enabled,
+			KeepOpen: true,
+			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+				ag.UpdatePolicy(func(c *config.Config) { c.Feishu.Enabled = !c.Feishu.Enabled })
+			},
+		},
+		{
+			Label: "📨 测试飞书群 Webhook 通知",
+			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+				go func() {
+					if err := ag.TestFeishu(ctx); err != nil {
+						mygo.Dialog.Error("飞书群通知测试失败", err.Error())
+					} else {
+						_ = mygo.NewNotification(mygo.NotificationOptions{
+							Title: "✅ 飞书群测试卡片已发送",
+							Body:  "请在飞书群中查收 MeshBot 卡片",
+						}).Show()
+					}
+				}()
+			},
+		},
 		mygo.Separator(),
 		{
-			Label: fmt.Sprintf("并发上限: %d · 超时: %ds · Diff上限: %d字符", cfg.Concurrency, cfg.AITimeoutSec, cfg.MaxDiffChars),
+			Label:    fmt.Sprintf("并发上限: %d · 超时: %ds · Diff上限: %d字符", cfg.Concurrency, cfg.AITimeoutSec, cfg.MaxDiffChars),
 			Disabled: true,
 		},
 		{

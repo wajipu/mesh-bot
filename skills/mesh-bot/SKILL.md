@@ -86,6 +86,7 @@ MeshBot **不会扫描系统里的所有仓库**，只监听 `repos` 中显式�
 | `wip_debounce_seconds` | `15` | WIP 连续编辑防抖秒数，避免频繁刷 AI |
 | `ignore_branch_prefixes` | `["dependabot/", "renovate/"]` | 忽略的分支前缀 |
 | `ignore_file_globs` | `["*.lock", "go.sum", ...]` | 纯命中这些模式时不触发评审 |
+| `feishu_webhook` | `{enabled: false, notify_conflicts: true, notify_needs_decision: true}` | 飞书群 Webhook（Hub 端统一去重发送）：**仅推送多人协调事件**（跨人冲突 + `needs_decision`），单人自检只留在本机状态栏 |
 | `concurrency` / `ai_timeout_sec` / `max_diff_chars` | `3` / `240` / `60000` | 并发上限、单次 AI 超时、Diff 最大字符数 |
 
 ## 5. 常见排查

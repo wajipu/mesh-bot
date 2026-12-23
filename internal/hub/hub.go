@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"sort"
 	"sync"
 	"time"
 
+	"mesh-bot/internal/notify"
 	"mesh-bot/internal/protocol"
 )
 
@@ -32,6 +34,8 @@ type Hub struct {
 	reviews     []protocol.ReviewReport
 	conflicts   []protocol.ConflictReport
 	subscribers map[*sseClient]struct{}
+	feishu      *notify.FeishuClient
+	notifiedIDs map[string]bool
 
 	server *http.Server
 }
@@ -42,7 +46,15 @@ func New() *Hub {
 		peers:       make(map[string]*protocol.PeerInfo),
 		snapshots:   make(map[string]protocol.ChangeSnapshot),
 		subscribers: make(map[*sseClient]struct{}),
+		notifiedIDs: make(map[string]bool),
 	}
+}
+
+// SetFeishu configures an optional Feishu group webhook for multi-person coordination events.
+func (h *Hub) SetFeishu(client *notify.FeishuClient) {
+	h.mu.Lock()
+	h.feishu = client
+	h.mu.Unlock()
 }
 
 // Handler returns the HTTP handler for the Hub (useful for httptest as well as production).
@@ -320,7 +332,20 @@ func (h *Hub) handlePublishReview(w http.ResponseWriter, r *http.Request) {
 			h.reviews = h.reviews[:maxStoredReviews]
 		}
 	}
+	fc := h.feishu
+	shouldNotify := fc != nil && fc.ShouldNotifyReview(rep) && !h.notifiedIDs[rep.ReportID]
+	if shouldNotify {
+		h.notifiedIDs[rep.ReportID] = true
+	}
 	h.mu.Unlock()
+
+	if shouldNotify {
+		go func(r protocol.ReviewReport) {
+			if err := fc.SendNeedsDecisionCard(context.Background(), r); err != nil {
+				log.Printf("[hub] feishu notify review failed: %v", err)
+			}
+		}(rep)
+	}
 
 	h.broadcast(protocol.HubEvent{
 		Type:      protocol.EventReviewReport,
@@ -360,7 +385,20 @@ func (h *Hub) handlePublishConflict(w http.ResponseWriter, r *http.Request) {
 			h.conflicts = h.conflicts[:maxStoredConflicts]
 		}
 	}
+	fc := h.feishu
+	shouldNotify := fc != nil && fc.ShouldNotifyConflict(rep) && !h.notifiedIDs[rep.ReportID]
+	if shouldNotify {
+		h.notifiedIDs[rep.ReportID] = true
+	}
 	h.mu.Unlock()
+
+	if shouldNotify {
+		go func(c protocol.ConflictReport) {
+			if err := fc.SendConflictCard(context.Background(), c); err != nil {
+				log.Printf("[hub] feishu notify conflict failed: %v", err)
+			}
+		}(rep)
+	}
 
 	h.broadcast(protocol.HubEvent{
 		Type:      protocol.EventConflictReport,

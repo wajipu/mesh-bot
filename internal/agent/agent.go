@@ -23,6 +23,7 @@ import (
 	"mesh-bot/internal/config"
 	"mesh-bot/internal/gitops"
 	"mesh-bot/internal/hub"
+	"mesh-bot/internal/notify"
 	"mesh-bot/internal/protocol"
 )
 
@@ -136,6 +137,9 @@ func (a *Agent) UpdatePolicy(fn func(cfg *config.Config)) {
 	a.mu.Lock()
 	fn(a.cfg)
 	a.runner = runnerFromConfig(a.cfg)
+	if a.embeddedHub != nil {
+		a.embeddedHub.SetFeishu(notify.NewFeishuClient(a.cfg.Feishu))
+	}
 	cfgCopy := *a.cfg
 	cfgPath := a.cfgPath
 	a.mu.Unlock()
@@ -144,6 +148,26 @@ func (a *Agent) UpdatePolicy(fn func(cfg *config.Config)) {
 		_ = config.Save(cfgPath, &cfgCopy)
 	}
 	a.notifyUI(nil)
+}
+
+// TestFeishu sends a verification card to the configured Feishu group webhook.
+func (a *Agent) TestFeishu(ctx context.Context) error {
+	a.mu.RLock()
+	fcfg := a.cfg.Feishu
+	name := a.cfg.DisplayName
+	a.mu.RUnlock()
+
+	if strings.TrimSpace(fcfg.WebhookURL) == "" {
+		return fmt.Errorf("尚未配置 feishu_webhook.webhook_url，请先在 ~/.mesh-bot/config.json 中填写飞书群机器人 Webhook 地址")
+	}
+	fcfg.Enabled = true
+	client := notify.NewFeishuClient(fcfg)
+	if err := client.SendTestCard(ctx, name); err != nil {
+		a.addLog("❌ 飞书群 Webhook 测试发送失败: %v", err)
+		return err
+	}
+	a.addLog("✅ 已向飞书群发送测试卡片")
+	return nil
 }
 
 // SetPaused pauses or resumes automatic commit/WIP detection.
@@ -199,6 +223,10 @@ func (a *Agent) Start(parentCtx context.Context) error {
 
 	if cfg.EmbedHub {
 		h := hub.New()
+		if fc := notify.NewFeishuClient(cfg.Feishu); fc != nil {
+			h.SetFeishu(fc)
+			a.addLog("飞书群多人协调 Webhook 已启用（仅推送跨人冲突与需拍板事项）")
+		}
 		bound, err := h.Start(cfg.HubListenAddr)
 		if err != nil {
 			a.addLog("内嵌 Hub 启动失败 (%s): %v", cfg.HubListenAddr, err)

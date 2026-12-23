@@ -18,6 +18,7 @@ import (
 	"mesh-bot/internal/agent"
 	"mesh-bot/internal/config"
 	"mesh-bot/internal/hub"
+	"mesh-bot/internal/notify"
 	"mesh-bot/internal/protocol"
 	"mesh-bot/internal/trayapp"
 )
@@ -41,6 +42,8 @@ func main() {
 		runInit(args)
 	case "import-koklam":
 		runImportKoklam(args)
+	case "test-feishu":
+		runTestFeishu(args)
 	case "trigger":
 		runTrigger(args)
 	case "status":
@@ -67,7 +70,8 @@ func printUsage() {
   mesh-bot hub [flags]        仅启动无界面内网 Hub 调度节点
   mesh-bot daemon [flags]     仅启动无界面本机 Bot Daemon（适合 SSH / 终端使用）
   mesh-bot init [flags]       初始化或更新配置文件并安装 Git post-commit Hook
-  mesh-bot import-koklam      直接从 ~/.koklam-pr-bot/config.json 导入 AI 配置与仓库
+  mesh-bot import-koklam      直接从 ~/.koklam-pr-bot/config.json 导入 AI 配置
+  mesh-bot test-feishu        发送测试卡片验证飞书群 Webhook 连通性
   mesh-bot trigger [repo]     手动触发本机 Bot 自检与跨人冲突检测
   mesh-bot status             在终端查看在线队友、评审和冲突状态
 
@@ -90,6 +94,8 @@ func loadAndApplyFlags(fs *flag.FlagSet, args []string) (*config.Config, string,
 	aiCLI := fs.String("ai", "", "本地 AI CLI（auto|codex|claude|agy|pi|opencode|gemini|mock|disabled）")
 	model := fs.String("model", "", "可选模型覆盖（如 gpt-6.2-sol）")
 	effort := fs.String("effort", "", "推理强度（low|medium|high）")
+	feishuURL := fs.String("feishu-webhook", "", "飞书群自定义机器人 Webhook URL（仅推送多人冲突与需拍板事项）")
+	feishuSecret := fs.String("feishu-secret", "", "可选：飞书群机器人签名校验 Secret")
 	repoPath := fs.String("repo", "", "添加要监听的本地 Git 仓库路径")
 	_ = fs.Parse(args)
 
@@ -130,6 +136,15 @@ func loadAndApplyFlags(fs *flag.FlagSet, args []string) (*config.Config, string,
 		cfg.ReasoningEffort = *effort
 		changed = true
 	}
+	if *feishuURL != "" {
+		cfg.Feishu.WebhookURL = strings.TrimSpace(*feishuURL)
+		cfg.Feishu.Enabled = true
+		changed = true
+	}
+	if *feishuSecret != "" {
+		cfg.Feishu.Secret = strings.TrimSpace(*feishuSecret)
+		changed = true
+	}
 	if changed {
 		_ = config.Save(*cfgPath, cfg)
 	}
@@ -158,9 +173,21 @@ func runApp(args []string) {
 func runHub(args []string) {
 	fs := flag.NewFlagSet("hub", flag.ExitOnError)
 	listen := fs.String("listen", ":19810", "Hub 监听地址")
+	feishuURL := fs.String("feishu-webhook", "", "飞书群自定义机器人 Webhook URL")
+	feishuSecret := fs.String("feishu-secret", "", "可选：飞书群机器人签名校验 Secret")
 	_ = fs.Parse(args)
 
 	h := hub.New()
+	if strings.TrimSpace(*feishuURL) != "" {
+		h.SetFeishu(notify.NewFeishuClient(notify.FeishuConfig{
+			Enabled:             true,
+			WebhookURL:          strings.TrimSpace(*feishuURL),
+			Secret:              strings.TrimSpace(*feishuSecret),
+			NotifyConflicts:     true,
+			NotifyNeedsDecision: true,
+		}))
+		log.Printf("已启用飞书群多人协调 Webhook 通知")
+	}
 	bound, err := h.Start(*listen)
 	if err != nil {
 		log.Fatalf("Hub 启动失败: %v", err)
@@ -237,6 +264,31 @@ func runImportKoklam(args []string) {
 	}
 	fmt.Printf("已从 %s 导入：\n  AI CLI: %s\n  Model:  %s\n  Effort: %s\n  Bins:   %v\n  Repos:  %v\n配置已保存到: %s\n",
 		res.SourcePath, res.AIProvider, res.ReviewModel, res.Effort, res.ImportedBins, res.ImportedRepos, *cfgPath)
+}
+
+func runTestFeishu(args []string) {
+	fs := flag.NewFlagSet("test-feishu", flag.ExitOnError)
+	cfgPath := fs.String("config", config.DefaultPath(), "配置文件路径")
+	webhook := fs.String("feishu-webhook", "", "临时覆盖飞书 Webhook URL")
+	secret := fs.String("feishu-secret", "", "临时覆盖飞书签名 Secret")
+	_ = fs.Parse(args)
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		log.Fatalf("加载配置失败: %v", err)
+	}
+	if *webhook != "" {
+		cfg.Feishu.WebhookURL = strings.TrimSpace(*webhook)
+		cfg.Feishu.Enabled = true
+	}
+	if *secret != "" {
+		cfg.Feishu.Secret = strings.TrimSpace(*secret)
+	}
+	ag := agent.New(cfg, *cfgPath)
+	if err := ag.TestFeishu(context.Background()); err != nil {
+		log.Fatalf("测试发送失败: %v", err)
+	}
+	fmt.Println("✅ 飞书群测试卡片发送成功！")
 }
 
 func runTrigger(args []string) {

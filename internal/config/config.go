@@ -7,6 +7,8 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+
+	"mesh-bot/internal/notify"
 )
 
 // RepoConfig represents a specific local git repository explicitly opted in for monitoring.
@@ -91,8 +93,9 @@ type Config struct {
 	EnableWIPWatch       bool     `json:"enable_wip_watch"`
 	WIPDebounceSec       int      `json:"wip_debounce_seconds"`
 	PollIntervalSec      int      `json:"poll_interval_sec"`
-	IgnoreBranchPrefixes []string `json:"ignore_branch_prefixes,omitempty"`
-	IgnoreFileGlobs      []string `json:"ignore_file_globs,omitempty"`
+	IgnoreBranchPrefixes []string            `json:"ignore_branch_prefixes,omitempty"`
+	IgnoreFileGlobs      []string            `json:"ignore_file_globs,omitempty"`
+	Feishu               notify.FeishuConfig `json:"feishu_webhook"`
 
 	Repos []RepoConfig `json:"repos"`
 }
@@ -137,6 +140,7 @@ func Default() *Config {
 		PollIntervalSec:      5,
 		IgnoreBranchPrefixes: []string{"dependabot/", "renovate/"},
 		IgnoreFileGlobs:      []string{"*.lock", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "go.sum", "*.min.js"},
+		Feishu:               notify.DefaultFeishuConfig(),
 		Repos:                []RepoConfig{},
 	}
 }
