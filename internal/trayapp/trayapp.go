@@ -36,6 +36,8 @@ type appUI struct {
 func Run(ctx context.Context, ag *agent.Agent) error {
 	mygo.App.SetName("MeshBot")
 	mygo.App.SetActivationPolicy("accessory")
+	// Keep status bar app alive when the popover hides/closes
+	mygo.App.OnWindowAllClosed(func() {})
 
 	viewModel := &appUI{
 		ctx:   ctx,
@@ -102,6 +104,10 @@ func Run(ctx context.Context, ag *agent.Agent) error {
 			Vibrancy:     mygo.VibrancyMenu,
 			CornerRadius: 12,
 			Content:      ui.View(viewModel.render),
+		})
+		fly.OnClose(func(e *mygo.CloseEvent) {
+			e.PreventDefault()
+			fly.Hide()
 		})
 
 		viewModel.mu.Lock()
