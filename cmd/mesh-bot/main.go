@@ -21,6 +21,7 @@ import (
 	"mesh-bot/internal/notify"
 	"mesh-bot/internal/protocol"
 	"mesh-bot/internal/trayapp"
+	"mesh-bot/internal/updater"
 )
 
 func main() {
@@ -48,6 +49,10 @@ func main() {
 		runTrigger(args)
 	case "status":
 		runStatus(args)
+	case "version":
+		fmt.Println("MeshBot", updater.CurrentLabel())
+	case "update":
+		runUpdate()
 	case "-h", "--help", "help":
 		printUsage()
 	default:
@@ -74,6 +79,8 @@ func printUsage() {
   mesh-bot test-feishu        发送测试卡片验证飞书群 Webhook 连通性
   mesh-bot trigger [repo]     手动触发本机 Bot 自检与跨人冲突检测
   mesh-bot status             在终端查看在线队友、评审和冲突状态
+  mesh-bot update             检查并拉取最新代码重新编译 MeshBot.app
+  mesh-bot version            显示当前版本与 Commit SHA
 
 常用示例:
   1. 队长（同时启动内网 Hub + 状态栏 Bot）:
@@ -327,6 +334,22 @@ func runTrigger(args []string) {
 	}
 	defer resp.Body.Close()
 	fmt.Println("已触发 MeshBot 自检与全员冲突检测。")
+}
+
+func runUpdate() {
+	res, err := updater.Check(context.Background())
+	if err != nil {
+		log.Fatalf("检查更新失败: %v", err)
+	}
+	fmt.Println(res.Summary)
+	if !res.HasUpdate {
+		return
+	}
+	fmt.Println("正在拉取并重新编译 MeshBot.app...")
+	if err := updater.ApplyAndScheduleRestart(context.Background()); err != nil {
+		log.Fatalf("更新失败: %v", err)
+	}
+	fmt.Println("✅ 更新完成，正在启动新版 MeshBot.app")
 }
 
 func runStatus(args []string) {

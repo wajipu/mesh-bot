@@ -17,6 +17,7 @@ import (
 	"mesh-bot/internal/agent"
 	"mesh-bot/internal/config"
 	"mesh-bot/internal/protocol"
+	"mesh-bot/internal/updater"
 )
 
 type appUI struct {
@@ -24,13 +25,17 @@ type appUI struct {
 	ag     *agent.Agent
 	flyout *mygo.Window
 
-	mu         sync.RWMutex
-	state      protocol.HubState
-	activeTab  int // 0: 总览, 1: 冲突, 2: 自检, 3: 日志, 4: 设置
-	modelDraft string
-	modelInit  bool
-	toastText  string
-	toastExp   time.Time
+	mu            sync.RWMutex
+	state         protocol.HubState
+	activeTab     int // 0: 总览, 1: 冲突, 2: 自检, 3: 日志, 4: 设置
+	modelDraft    string
+	modelInit     bool
+	checkingUpd   bool
+	applyingUpd   bool
+	updateRes     *updater.CheckResult
+	updateErr     string
+	toastText     string
+	toastExp      time.Time
 }
 
 // Run launches the pure-Go MyGo macOS status bar Popover application backed by the given Agent.
@@ -767,6 +772,115 @@ func (u *appUI) renderSettingsTab(c *ui.Context, th *ui.Theme, cfg config.Config
 			}
 			if ui.Button(c, "打开 config.json").Grow(1).Clicked() {
 				_ = mygo.Shell.OpenPath(u.ag.ConfigPath())
+			}
+		})
+	})
+
+	// Version & In-App Updater Card
+	u.sectionHeader(c, th, "版本与更新", "", nil)
+	u.mu.RLock()
+	checking := u.checkingUpd
+	applying := u.applyingUpd
+	updRes := u.updateRes
+	updErr := u.updateErr
+	u.mu.RUnlock()
+
+	ui.Column(c).FillWidth().Padding(10, 12).Radius(10).Background(cardBg).Border(1, cardBorder).Gap(8).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+			ui.Column(c).Gap(2).Children(func() {
+				ui.Text(c, "MeshBot "+updater.CurrentLabel()).FontSize(12.5).Bold().TextColor(th.Text)
+				sub := "点击右侧检查 GitHub 最新版本"
+				subColor := th.TextMuted
+				switch {
+				case applying:
+					sub = "正在拉取代码并重新编译 MeshBot.app..."
+					subColor = th.Accent
+				case checking:
+					sub = "正在检查更新..."
+					subColor = th.Accent
+				case updErr != "":
+					sub = updErr
+					subColor = th.Danger
+				case updRes != nil:
+					sub = updRes.Summary
+					if updRes.HasUpdate {
+						subColor = th.Warning
+					} else {
+						subColor = th.Success
+					}
+				}
+				ui.Text(c, sub).FontSize(11).TextColor(subColor)
+			})
+		})
+
+		ui.Row(c).FillWidth().Gap(8).Children(func() {
+			checkLabel := "检查更新"
+			if checking {
+				checkLabel = "检查中..."
+			}
+			if ui.Button(c, checkLabel).Grow(1).Clicked() && !checking && !applying {
+				u.mu.Lock()
+				u.checkingUpd = true
+				u.updateErr = ""
+				fly := u.flyout
+				u.mu.Unlock()
+				if fly != nil {
+					fly.Invalidate()
+				}
+				go func() {
+					res, err := updater.Check(u.ctx)
+					u.mu.Lock()
+					u.checkingUpd = false
+					if err != nil {
+						u.updateErr = err.Error()
+					} else {
+						u.updateRes = res
+					}
+					f := u.flyout
+					u.mu.Unlock()
+					if f != nil {
+						f.Invalidate()
+					}
+					if err != nil {
+						u.showToast("检查更新失败")
+					} else if res.HasUpdate {
+						u.showToast("发现新版本 " + res.LatestCommit)
+					} else {
+						u.showToast("当前已是最新版本")
+					}
+				}()
+			}
+
+			if updRes != nil && updRes.HasUpdate {
+				updLabel := "立即更新并重启"
+				if applying {
+					updLabel = "更新编译中..."
+				}
+				if ui.PrimaryButton(c, updLabel).Grow(1).Clicked() && !applying {
+					u.mu.Lock()
+					u.applyingUpd = true
+					u.updateErr = ""
+					fly := u.flyout
+					u.mu.Unlock()
+					if fly != nil {
+						fly.Invalidate()
+					}
+					go func() {
+						if err := updater.ApplyAndScheduleRestart(u.ctx); err != nil {
+							u.mu.Lock()
+							u.applyingUpd = false
+							u.updateErr = err.Error()
+							f := u.flyout
+							u.mu.Unlock()
+							if f != nil {
+								f.Invalidate()
+							}
+							u.showToast("更新失败: " + err.Error())
+							return
+						}
+						mygo.App.Quit()
+					}()
+				}
 			}
 		})
 	})

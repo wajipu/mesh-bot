@@ -5,10 +5,14 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="MeshBot.app"
 OUT_DIR="${ROOT_DIR}/dist/${APP_NAME}"
 
-echo "Building MeshBot (pure Go + MyGo)..."
+COMMIT_SHA="$(git -C "${ROOT_DIR}" rev-parse --short HEAD 2>/dev/null || echo "dev")"
+LDFLAGS="-X mesh-bot/internal/updater.CommitSHA=${COMMIT_SHA} -X mesh-bot/internal/updater.DefaultRepoDir=${ROOT_DIR}"
+
+echo "Building MeshBot (${COMMIT_SHA}, pure Go + MyGo)..."
 cd "${ROOT_DIR}"
 mkdir -p "${OUT_DIR}/Contents/MacOS" "${OUT_DIR}/Contents/Resources"
-go build -o "${OUT_DIR}/Contents/MacOS/mesh-bot" ./cmd/mesh-bot
+go build -ldflags "${LDFLAGS}" -o "${OUT_DIR}/Contents/MacOS/mesh-bot" ./cmd/mesh-bot
+go build -ldflags "${LDFLAGS}" -o "${ROOT_DIR}/bin/mesh-bot" ./cmd/mesh-bot
 
 cat > "${OUT_DIR}/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
