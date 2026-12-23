@@ -21,6 +21,9 @@ type RepoConfig struct {
 	Name                 string   `json:"name,omitempty"`    // Auto-derived from dir name if empty
 	YunxiaoRepoID        int64    `json:"yunxiao_repo_id,omitempty"`
 	YunxiaoWebURL        string   `json:"yunxiao_web_url,omitempty"`
+	LinkedIssueKey       string   `json:"linked_issue_key,omitempty"`
+	LinkedIssueSubject   string   `json:"linked_issue_subject,omitempty"`
+	LinkedIssueURL       string   `json:"linked_issue_url,omitempty"`
 	Enabled              *bool    `json:"enabled,omitempty"` // nil means true
 	AutoSelfReview       *bool    `json:"auto_self_review,omitempty"`
 	AutoGuardCheck       *bool    `json:"auto_guard_check,omitempty"`

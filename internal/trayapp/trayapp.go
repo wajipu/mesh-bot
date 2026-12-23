@@ -28,7 +28,7 @@ type appUI struct {
 
 	mu            sync.RWMutex
 	state         protocol.HubState
-	activeTab       int // 0: 看板, 1: 项目, 2: 日志, 3: 设置
+	activeTab       int // 0: 看板, 1: 项目, 2: 工单, 3: 日志, 4: 设置
 	selPeerID       string
 	pokeCount       int
 	modelDraft    string
@@ -49,6 +49,10 @@ type appUI struct {
 	yxSelBranch     string
 	yxCommitsLoad   bool
 	yxCommits       []yunxiao.CommitInfo
+	yxIssuesSearch  string
+	yxIssuesLoad    bool
+	yxIssuesErr     string
+	yxIssues        []yunxiao.WorkItem
 	toastText       string
 	toastExp        time.Time
 }
@@ -481,14 +485,14 @@ func (u *appUI) render(c *ui.Context) {
 			}
 		}
 
-		// ── Segmented Navigation (4 clean tabs) ─────────────────
+		// ── Segmented Navigation (5 clean tabs) ─────────────────
 		boardTab := "看板"
 		if activeConflicts > 0 {
 			boardTab = fmt.Sprintf("看板 (%d冲突)", activeConflicts)
 		}
 		projTab := fmt.Sprintf("项目 (%d)", countEnabledRepos(cfg.Repos))
 		ui.Box(c).FillWidth().Padding(0, 16, 10, 16).Children(func() {
-			ui.Segmented(c, &u.activeTab, boardTab, projTab, "日志", "设置").FillWidth()
+			ui.Segmented(c, &u.activeTab, boardTab, projTab, "工单", "日志", "设置").FillWidth()
 		})
 
 		ui.Divider(c)
@@ -529,8 +533,10 @@ func (u *appUI) render(c *ui.Context) {
 				case 1:
 					u.renderProjectsTab(c, th, st, cfg, cardBg, cardBorder, subtleBg)
 				case 2:
-					u.renderLogsTab(c, th, st, cardBg, cardBorder, subtleBg)
+					u.renderIssuesTab(c, th, cfg, cardBg, cardBorder, subtleBg)
 				case 3:
+					u.renderLogsTab(c, th, st, cardBg, cardBorder, subtleBg)
+				case 4:
 					u.renderSettingsTab(c, th, cfg, cardBg, cardBorder)
 				}
 			})
@@ -580,17 +586,19 @@ func (u *appUI) render(c *ui.Context) {
 }
 
 type kanbanCard struct {
-	reportID   string
-	canAutoFix bool
-	labelColor ui.Color
-	labelText  string
-	title      string
-	branch     string
-	summary    string
-	meta       string
-	liveLines  []string
-	members    []string
-	fixPrompt  string
+	reportID    string
+	canAutoFix  bool
+	issueKey    string
+	issueURL    string
+	labelColor  ui.Color
+	labelText   string
+	title       string
+	branch      string
+	summary     string
+	meta        string
+	liveLines   []string
+	members     []string
+	fixPrompt   string
 }
 
 func (u *appUI) renderKanbanTab(c *ui.Context, th *ui.Theme, st protocol.HubState, conflicts []protocol.ConflictReport, cardBg, cardBorder, subtleBg ui.Color) {
@@ -648,6 +656,11 @@ func (u *appUI) renderKanbanTab(c *ui.Context, th *ui.Theme, st protocol.HubStat
 		if r.DurationMs > 0 {
 			meta += fmt.Sprintf(" · %.1fs", float64(r.DurationMs)/1000)
 		}
+		issueKey, issueURL := "", ""
+		if r.LinkedIssue != nil {
+			issueKey = r.LinkedIssue.SerialNumber
+			issueURL = r.LinkedIssue.WebURL
+		}
 		switch r.Status {
 		case protocol.ReviewRunning:
 			elapsed := int(time.Since(r.CreatedAt).Seconds())
@@ -655,6 +668,8 @@ func (u *appUI) renderKanbanTab(c *ui.Context, th *ui.Theme, st protocol.HubStat
 				elapsed = 0
 			}
 			doingCards = append(doingCards, kanbanCard{
+				issueKey:   issueKey,
+				issueURL:   issueURL,
 				labelColor: th.Accent,
 				labelText:  "AI 自检",
 				title:      r.RepoName,
@@ -669,6 +684,8 @@ func (u *appUI) renderKanbanTab(c *ui.Context, th *ui.Theme, st protocol.HubStat
 			todoCards = append(todoCards, kanbanCard{
 				reportID:   r.ReportID,
 				canAutoFix: r.Status == protocol.ReviewIssues || r.Status == protocol.ReviewWarn,
+				issueKey:   issueKey,
+				issueURL:   issueURL,
 				labelColor: col,
 				labelText:  lbl,
 				title:      r.RepoName,
@@ -680,6 +697,8 @@ func (u *appUI) renderKanbanTab(c *ui.Context, th *ui.Theme, st protocol.HubStat
 			})
 		case protocol.ReviewPass:
 			doneCards = append(doneCards, kanbanCard{
+				issueKey:   issueKey,
+				issueURL:   issueURL,
 				labelColor: th.Success,
 				labelText:  "通过",
 				title:      r.RepoName,
@@ -737,7 +756,19 @@ func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, do
 					}
 				})
 
-				ui.Text(c, truncateHead(card.title, 24)).FontSize(12).Bold().TextColor(th.Text)
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(4).Children(func() {
+					ui.Text(c, truncateHead(card.title, 20)).FontSize(12).Bold().TextColor(th.Text)
+					if card.issueKey != "" {
+						iURL := card.issueURL
+						iKey := card.issueKey
+						box := ui.Box(c).Padding(1, 6).Radius(5).Background(ui.RGBA(175, 82, 222, 0.22)).Children(func() {
+							ui.Text(c, iKey).FontSize(9.5).Bold().TextColor(ui.Hex("#AF52DE"))
+						})
+						if box.Clicked() && iURL != "" {
+							_ = mygo.Shell.OpenExternal(iURL)
+						}
+					}
+				})
 				ui.Text(c, truncateHead(card.branch, 28)).FontSize(10).TextColor(th.TextMuted)
 				ui.Text(c, truncateHead(card.summary, 52)).FontSize(11).TextColor(th.Text)
 
@@ -904,6 +935,19 @@ func (u *appUI) renderProjectsTab(c *ui.Context, th *ui.Theme, st protocol.HubSt
 							ui.Text(c, truncateHead(summary, 78)).FontSize(11.5).TextColor(th.TextMuted)
 						} else {
 							ui.Text(c, truncatePath(rc.Path, 70)).FontSize(10.5).TextColor(th.TextMuted)
+						}
+
+						if rc.LinkedIssueKey != "" {
+							iURL := rc.LinkedIssueURL
+							ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+								box := ui.Box(c).Padding(1, 6).Radius(5).Background(ui.RGBA(175, 82, 222, 0.22)).Children(func() {
+									ui.Text(c, rc.LinkedIssueKey).FontSize(10).Bold().TextColor(ui.Hex("#AF52DE"))
+								})
+								if box.Clicked() && iURL != "" {
+									_ = mygo.Shell.OpenExternal(iURL)
+								}
+								ui.Text(c, truncateHead(rc.LinkedIssueSubject, 56)).FontSize(10.5).TextColor(th.TextMuted)
+							})
 						}
 
 						if rc.YunxiaoRepoID > 0 && u.yxBranchRepo == rc.YunxiaoRepoID {
@@ -1389,6 +1433,116 @@ func (u *appUI) renderReviewsTab(c *ui.Context, th *ui.Theme, st protocol.HubSta
 		}
 	}
 
+}
+
+func (u *appUI) loadYunxiaoIssues(keyword string) {
+	u.mu.Lock()
+	u.yxIssuesLoad = true
+	u.yxIssuesErr = ""
+	fly := u.flyout
+	u.mu.Unlock()
+	if fly != nil {
+		fly.Invalidate()
+	}
+
+	items, err := u.ag.SearchYunxiaoWorkItems(u.ctx, keyword)
+	u.mu.Lock()
+	u.yxIssuesLoad = false
+	if err != nil {
+		u.yxIssuesErr = err.Error()
+	} else {
+		u.yxIssues = items
+	}
+	f := u.flyout
+	u.mu.Unlock()
+	if f != nil {
+		f.Invalidate()
+	}
+}
+
+func (u *appUI) renderIssuesTab(c *ui.Context, th *ui.Theme, cfg config.Config, cardBg, cardBorder, subtleBg ui.Color) {
+	u.mu.RLock()
+	loading := u.yxIssuesLoad
+	iErr := u.yxIssuesErr
+	items := append([]yunxiao.WorkItem(nil), u.yxIssues...)
+	u.mu.RUnlock()
+
+	if !loading && len(items) == 0 && iErr == "" && u.ag.YunxiaoAvailable() {
+		go u.loadYunxiaoIssues(u.yxIssuesSearch)
+	}
+
+	ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+		inp := ui.TextInput(c, &u.yxIssuesSearch).Placeholder("搜索云效工作项 / 缺陷 / 需求标题...").Grow(1)
+		if inp.Submitted() {
+			go u.loadYunxiaoIssues(u.yxIssuesSearch)
+		}
+		if ui.Button(c, "搜索").Clicked() {
+			go u.loadYunxiaoIssues(u.yxIssuesSearch)
+		}
+		if ui.Button(c, "刷新").Clicked() {
+			go u.loadYunxiaoIssues(u.yxIssuesSearch)
+		}
+	})
+
+	if loading {
+		u.emptyCard(c, th, subtleBg, cardBorder, "正在通过 aliyun CLI 拉取云效工作项...", "需求 · 任务 · 缺陷")
+		return
+	}
+	if iErr != "" {
+		u.emptyCard(c, th, subtleBg, cardBorder, "拉取云效工作项失败", iErr)
+		return
+	}
+	if len(items) == 0 {
+		u.emptyCard(c, th, subtleBg, cardBorder, "暂无匹配的云效工作项", "可输入关键词搜索，或确认 aliyun devops 已登录")
+		return
+	}
+
+	ui.Column(c).FillWidth().Gap(8).Children(func() {
+		for _, it := range items {
+			item := it
+			catColor := th.Accent
+			if item.CategoryID == "Bug" {
+				catColor = th.Danger
+			} else if item.CategoryID == "Task" {
+				catColor = th.Success
+			}
+			typeLabel := emptyOr(item.WorkitemType.Name, item.CategoryID)
+			statusLabel := emptyOr(item.Status.DisplayName, item.Status.Name)
+			assignee := emptyOr(item.AssignedTo.Name, "未分配")
+
+			ui.Column(c).FillWidth().Padding(9, 12).Radius(9).Background(cardBg).Border(1, cardBorder).Gap(5).Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+					ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, item.SerialNumber).FontSize(12).Bold().TextColor(ui.Hex("#AF52DE"))
+						u.pill(c, typeLabel, catColor, th.Dark)
+						if statusLabel != "" {
+							u.pill(c, statusLabel, th.TextMuted, th.Dark)
+						}
+					})
+					ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+						ui.Box(c).Size(20, 20).Radius(10).Background(peerAvatarColor(assignee)).Center().Children(func() {
+							ui.Text(c, peerInitial(assignee)).FontSize(9.5).Bold().TextColor(ui.Hex("#FFFFFF"))
+						})
+						ui.Text(c, assignee).FontSize(11).TextColor(th.TextMuted)
+						if ui.Button(c, "关联项目").Clicked() {
+							if err := u.ag.LinkIssueToRepo("", item); err != nil {
+								u.showToast(err.Error())
+							} else {
+								u.showToast("已关联 " + item.SerialNumber + " 到当前监听项目")
+							}
+						}
+						if item.WebURL != "" {
+							url := item.WebURL
+							if ui.Button(c, "打开").Clicked() {
+								_ = mygo.Shell.OpenExternal(url)
+							}
+						}
+					})
+				})
+				ui.Text(c, truncateHead(item.Subject, 84)).FontSize(12).TextColor(th.Text)
+			})
+		}
+	})
 }
 
 func (u *appUI) renderLogsTab(c *ui.Context, th *ui.Theme, st protocol.HubState, cardBg, cardBorder, subtleBg ui.Color) {

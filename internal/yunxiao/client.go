@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +20,7 @@ type Config struct {
 	Enabled        bool     `json:"enabled"`
 	AliyunBin      string   `json:"aliyun_bin,omitempty"`
 	OrganizationID string   `json:"organization_id,omitempty"`
+	SpaceID        string   `json:"space_id,omitempty"`
 	ScanRoots      []string `json:"scan_roots,omitempty"`
 }
 
@@ -92,18 +94,53 @@ type Branch struct {
 	Commit        CommitInfo `json:"commit"`
 }
 
-// Client invokes the local `aliyun devops` CLI to query Yunxiao Codeup.
+// ProjexProject represents a Yunxiao Projex project space.
+type ProjexProject struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	CustomCode string `json:"customCode"`
+}
+
+// WorkItem represents a Yunxiao Projex issue (Req / Task / Bug).
+type WorkItem struct {
+	ID           string `json:"id"`
+	SerialNumber string `json:"serialNumber"`
+	Subject      string `json:"subject"`
+	CategoryID   string `json:"categoryId"` // Req, Task, Bug
+	AssignedTo   struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	} `json:"assignedTo"`
+	Status struct {
+		ID          string `json:"id"`
+		Name        string `json:"name"`
+		DisplayName string `json:"displayName"`
+	} `json:"status"`
+	WorkitemType struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	} `json:"workitemType"`
+	Space struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	} `json:"space"`
+	WebURL string `json:"web_url,omitempty"`
+}
+
+// Client invokes the local `aliyun devops` CLI to query Yunxiao Codeup & Projex.
 type Client struct {
-	mu    sync.Mutex
-	cfg   Config
-	orgID string
+	mu      sync.Mutex
+	cfg     Config
+	orgID   string
+	spaceID string
 }
 
 // NewClient creates a Yunxiao CLI client.
 func NewClient(cfg Config) *Client {
 	return &Client{
-		cfg:   cfg,
-		orgID: strings.TrimSpace(cfg.OrganizationID),
+		cfg:     cfg,
+		orgID:   strings.TrimSpace(cfg.OrganizationID),
+		spaceID: strings.TrimSpace(cfg.SpaceID),
 	}
 }
 
@@ -245,6 +282,106 @@ func (c *Client) ListCommits(ctx context.Context, repoID int64, refName string, 
 		return nil, fmt.Errorf("解析云效提交列表失败: %w", err)
 	}
 	return commits, nil
+}
+
+// DefaultSpaceID returns the configured or auto-discovered Yunxiao Projex space ID.
+func (c *Client) DefaultSpaceID(ctx context.Context) (string, error) {
+	c.mu.Lock()
+	if c.spaceID != "" {
+		id := c.spaceID
+		c.mu.Unlock()
+		return id, nil
+	}
+	c.mu.Unlock()
+
+	orgID, err := c.OrganizationID(ctx)
+	if err != nil {
+		return "", err
+	}
+	out, err := c.run(ctx, "devops", "projex-search-projects", "--organization-id", orgID, "--per-page", "10")
+	if err != nil {
+		return "", err
+	}
+	var projects []ProjexProject
+	if err := json.Unmarshal(out, &projects); err != nil {
+		return "", fmt.Errorf("解析云效项目空间失败: %w", err)
+	}
+	if len(projects) == 0 {
+		return "", fmt.Errorf("未查到任何云效 Projex 项目空间")
+	}
+	c.mu.Lock()
+	c.spaceID = projects[0].ID
+	c.mu.Unlock()
+	return projects[0].ID, nil
+}
+
+// SearchWorkItems queries Yunxiao Projex issues (Req / Task / Bug) in the default space.
+func (c *Client) SearchWorkItems(ctx context.Context, keyword string, perPage int) ([]WorkItem, error) {
+	orgID, err := c.OrganizationID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	spaceID, err := c.DefaultSpaceID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if perPage <= 0 || perPage > 50 {
+		perPage = 20
+	}
+	args := []string{
+		"devops", "projex-search-workitems",
+		"--organization-id", orgID,
+		"--space-id", spaceID,
+		"--category", "Req,Task,Bug",
+		"--per-page", strconv.Itoa(perPage),
+	}
+	if kw := strings.TrimSpace(keyword); kw != "" {
+		cond := map[string]any{
+			"conditionGroups": [][]map[string]any{
+				{
+					{
+						"fieldIdentifier": "subject",
+						"operator":        "CONTAINS",
+						"value":           []string{kw},
+						"toValue":         nil,
+						"className":       "string",
+						"format":          "input",
+					},
+				},
+			},
+		}
+		if b, err := json.Marshal(cond); err == nil {
+			args = append(args, "--conditions", string(b))
+		}
+	}
+	out, err := c.run(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
+	var items []WorkItem
+	if err := json.Unmarshal(out, &items); err != nil {
+		return nil, fmt.Errorf("解析云效工作项失败: %w", err)
+	}
+	for i := range items {
+		sp := items[i].Space.ID
+		if sp == "" {
+			sp = spaceID
+		}
+		items[i].WebURL = fmt.Sprintf("https://devops.aliyun.com/projex/project/%s/workitem/%s", sp, items[i].ID)
+	}
+	return items, nil
+}
+
+var issueKeyRe = regexp.MustCompile(`\b([A-Z]{2,8}-\d+)\b`)
+
+// ExtractIssueKey extracts a Yunxiao work item key like "UVUN-1898" from branch name or commit message.
+func ExtractIssueKey(texts ...string) string {
+	for _, t := range texts {
+		if m := issueKeyRe.FindStringSubmatch(strings.ToUpper(t)); len(m) == 2 {
+			return m[1]
+		}
+	}
+	return ""
 }
 
 func (c *Client) resolveBin() string {

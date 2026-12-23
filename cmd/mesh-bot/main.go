@@ -416,6 +416,17 @@ func runYunxiao(args []string) {
 		for _, b := range branches {
 			fmt.Printf("  %-36s  %s  %-10s  %s\n", b.Name, b.Commit.ShortID, b.Commit.AuthorName, b.Commit.Title)
 		}
+	case "issues":
+		fs := flag.NewFlagSet("yunxiao issues", flag.ExitOnError)
+		search := fs.String("search", "", "按工作项标题模糊搜索")
+		_ = fs.Parse(args[1:])
+		items, err := client.SearchWorkItems(ctx, *search, 20)
+		if err != nil {
+			log.Fatalf("查询云效工作项失败: %v", err)
+		}
+		for _, it := range items {
+			fmt.Printf("  %-10s  [%-6s]  %-8s  %-6s  %s\n", it.SerialNumber, it.WorkitemType.Name, it.Status.DisplayName, it.AssignedTo.Name, it.Subject)
+		}
 	default:
 		log.Fatalf("未知 yunxiao 子命令: %s", args[0])
 	}

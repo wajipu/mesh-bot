@@ -329,6 +329,41 @@ func (a *Agent) ListYunxiaoCommits(ctx context.Context, yxRepoID int64, branch s
 	return a.yx.ListCommits(ctx, yxRepoID, branch, count)
 }
 
+// SearchYunxiaoWorkItems searches Yunxiao Projex issues (Req / Task / Bug).
+func (a *Agent) SearchYunxiaoWorkItems(ctx context.Context, keyword string) ([]yunxiao.WorkItem, error) {
+	if a.yx == nil {
+		return nil, fmt.Errorf("云效客户端未初始化")
+	}
+	return a.yx.SearchWorkItems(ctx, keyword, 20)
+}
+
+// LinkIssueToRepo binds a Yunxiao work item to a watched local repository so its Kanban cards carry the issue badge.
+func (a *Agent) LinkIssueToRepo(repoPath string, item yunxiao.WorkItem) error {
+	a.mu.Lock()
+	found := false
+	for i := range a.cfg.Repos {
+		if a.cfg.Repos[i].Path == repoPath || (repoPath == "" && a.cfg.Repos[i].IsEnabled()) {
+			a.cfg.Repos[i].LinkedIssueKey = item.SerialNumber
+			a.cfg.Repos[i].LinkedIssueSubject = item.Subject
+			a.cfg.Repos[i].LinkedIssueURL = item.WebURL
+			found = true
+			break
+		}
+	}
+	cfgCopy := *a.cfg
+	cfgPath := a.cfgPath
+	a.mu.Unlock()
+	if !found {
+		return fmt.Errorf("请先在「项目」Tab 添加至少一个监听项目")
+	}
+	if cfgPath != "" {
+		_ = config.Save(cfgPath, &cfgCopy)
+	}
+	a.addLog("🔗 已关联云效工作项 %s (%s)", item.SerialNumber, item.Subject)
+	a.notifyUI(nil)
+	return nil
+}
+
 // AddYunxiaoRepo adds a matched local clone of a Yunxiao repository to watched repos,
 // setting its Yunxiao name, ID, and WebURL before triggering the first scan.
 func (a *Agent) AddYunxiaoRepo(ctx context.Context, yxRepo yunxiao.Repository) (*config.RepoConfig, error) {
@@ -701,6 +736,25 @@ func (a *Agent) runSelfReview(ctx context.Context, repoPath string, snap protoco
 	start := time.Now()
 	prov := a.ResolvedAIProvider()
 
+	var linkedIssue *protocol.LinkedIssue
+	a.mu.RLock()
+	for _, r := range a.cfg.Repos {
+		if r.Path == repoPath && r.LinkedIssueKey != "" {
+			linkedIssue = &protocol.LinkedIssue{
+				SerialNumber: r.LinkedIssueKey,
+				Subject:      r.LinkedIssueSubject,
+				WebURL:       r.LinkedIssueURL,
+			}
+			break
+		}
+	}
+	a.mu.RUnlock()
+	if linkedIssue == nil {
+		if key := yunxiao.ExtractIssueKey(snap.Branch, snap.CommitMessage); key != "" {
+			linkedIssue = &protocol.LinkedIssue{SerialNumber: key}
+		}
+	}
+
 	running := protocol.ReviewReport{
 		ReportID:     reportID,
 		SnapshotID:   snap.SnapshotID,
@@ -712,6 +766,7 @@ func (a *Agent) runSelfReview(ctx context.Context, repoPath string, snap protoco
 		HeadCommit:   snap.HeadCommit,
 		IsWIP:        snap.IsWIP,
 		AgentSession: snap.AgentSession,
+		LinkedIssue:  linkedIssue,
 		Status:       protocol.ReviewRunning,
 		Stage:       fmt.Sprintf("调用 %s 审查中...", prov),
 		Summary:     fmt.Sprintf("%s 的 Bot (%s) 正在审查 %d 个改动文件...", snap.DisplayName, prov, len(snap.ChangedFiles)),

@@ -66,27 +66,37 @@ const (
 	ReviewError         ReviewStatus = "error"
 )
 
+// LinkedIssue represents a Yunxiao Projex work item (Req / Task / Bug) attached to a task card.
+type LinkedIssue struct {
+	SerialNumber string `json:"serial_number"`
+	Subject      string `json:"subject,omitempty"`
+	WebURL       string `json:"web_url,omitempty"`
+	Status       string `json:"status,omitempty"`
+	Type         string `json:"type,omitempty"`
+}
+
 // ReviewReport is produced by the committer's own Bot (self-review).
 type ReviewReport struct {
-	ReportID    string       `json:"report_id"`
-	SnapshotID  string       `json:"snapshot_id"`
-	PeerID      string       `json:"peer_id"`
-	DisplayName string       `json:"display_name"`
-	RepoID      string       `json:"repo_id"`
-	RepoName    string       `json:"repo_name"`
+	ReportID     string       `json:"report_id"`
+	SnapshotID   string       `json:"snapshot_id"`
+	PeerID       string       `json:"peer_id"`
+	DisplayName  string       `json:"display_name"`
+	RepoID       string       `json:"repo_id"`
+	RepoName     string       `json:"repo_name"`
 	Branch       string       `json:"branch"`
 	HeadCommit   string       `json:"head_commit"`
 	IsWIP        bool         `json:"is_wip"`
 	AgentSession string       `json:"agent_session,omitempty"`
+	LinkedIssue  *LinkedIssue `json:"linked_issue,omitempty"`
 	Status       ReviewStatus `json:"status"`
-	Stage       string       `json:"stage,omitempty"`
-	LiveLines   []string     `json:"live_lines,omitempty"`
-	Summary     string       `json:"summary"`
-	Findings    []Finding    `json:"findings,omitempty"`
-	FixPrompt   string       `json:"fix_prompt,omitempty"`
-	Provider    string       `json:"provider"`
-	DurationMs  int64        `json:"duration_ms"`
-	CreatedAt   time.Time    `json:"created_at"`
+	Stage        string       `json:"stage,omitempty"`
+	LiveLines    []string     `json:"live_lines,omitempty"`
+	Summary      string       `json:"summary"`
+	Findings     []Finding    `json:"findings,omitempty"`
+	FixPrompt    string       `json:"fix_prompt,omitempty"`
+	Provider     string       `json:"provider"`
+	DurationMs   int64        `json:"duration_ms"`
+	CreatedAt    time.Time    `json:"created_at"`
 }
 
 // TextConflict describes a file-level textual merge conflict detected without touching working trees.
