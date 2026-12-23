@@ -28,6 +28,7 @@ type appUI struct {
 	mu            sync.RWMutex
 	state         protocol.HubState
 	activeTab     int // 0: 总览, 1: 冲突, 2: 自检, 3: 日志, 4: 设置
+	pokeCount     int
 	modelDraft    string
 	modelInit     bool
 	checkingUpd   bool
@@ -53,8 +54,9 @@ func Run(ctx context.Context, ag *agent.Agent) error {
 	}
 
 	var (
-		trayMu sync.Mutex
-		tray   *mygo.Tray
+		trayMu   sync.Mutex
+		tray     *mygo.Tray
+		lastMood MascotMood = -1
 	)
 
 	refreshUI := func(st protocol.HubState, notif *protocol.Notification) {
@@ -65,11 +67,19 @@ func Run(ctx context.Context, ag *agent.Agent) error {
 
 		trayMu.Lock()
 		t := tray
+		mood := moodForState(st)
+		moodChanged := mood != lastMood
+		if t != nil && moodChanged {
+			lastMood = mood
+		}
 		trayMu.Unlock()
 		if t != nil {
 			title, tooltip := buildTrayBadge(st)
 			t.SetTitle(title)
 			t.SetToolTip(tooltip)
+			if moodChanged {
+				_ = t.SetIcon(makeSmileyIconPNG(mood), false)
+			}
 		}
 		if fly != nil {
 			fly.Invalidate()
@@ -88,8 +98,8 @@ func Run(ctx context.Context, ag *agent.Agent) error {
 
 		t, err := mygo.NewTray(mygo.TrayOptions{
 			ID:              "mesh-bot-status",
-			Icon:            makeTrayIconPNG(),
-			IconIsTemplate:  true,
+			Icon:            makeSmileyIconPNG(MoodHappy),
+			IconIsTemplate:  false,
 			Title:           " 1",
 			MonospacedTitle: true,
 			ToolTip:         "MeshBot 内网多人协同评审",
@@ -344,7 +354,12 @@ func (u *appUI) render(c *ui.Context) {
 			ui.Column(c).Gap(2).Children(func() {
 				ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
 					dotColor := statusDotColor(th, st)
-					ui.Box(c).Size(8, 8).Radius(4).Background(dotColor)
+					mascotFace := mascotEmoji(moodForState(st))
+					if ui.Box(c).Padding(1, 4).Radius(6).Children(func() {
+						ui.Text(c, mascotFace).FontSize(14)
+					}).Clicked() {
+						u.pokeMascot()
+					}
 					ui.Text(c, "MeshBot").FontSize(14.5).Bold().TextColor(th.Text)
 					u.pill(c, statusLabel(st), dotColor, th.Dark)
 				})
@@ -643,7 +658,7 @@ func (u *appUI) renderOverviewTab(c *ui.Context, th *ui.Theme, st protocol.HubSt
 
 func (u *appUI) renderConflictsTab(c *ui.Context, th *ui.Theme, conflicts []protocol.ConflictReport, cardBg, cardBorder, subtleBg ui.Color) {
 	if len(conflicts) == 0 {
-		u.emptyCard(c, th, subtleBg, cardBorder, "暂无跨人冲突记录", "当队友提交改动且与你的分支重叠或接口变更时，将在此实时显示")
+		u.emptyCard(c, th, subtleBg, cardBorder, "风平浪静，今日零冲突", "放心写代码，一旦队友改到同一块逻辑我会立刻变脸喊你")
 		return
 	}
 	for _, item := range conflicts {
@@ -1063,6 +1078,49 @@ func buildTrayBadge(st protocol.HubState) (string, string) {
 	}
 	return fmt.Sprintf(" %d", onlinePeers),
 		fmt.Sprintf("MeshBot: %d 人在线，当前无冲突", onlinePeers)
+}
+
+func (u *appUI) pokeMascot() {
+	lines := []string{
+		"别戳啦，我在认真帮你盯着队友呢",
+		"护盘能量 100%，放心大胆写代码",
+		"一旦有冲突我会立刻惊呆变脸提醒你",
+		"今天也要优雅地零冲突合并代码",
+		"小黄脸在线值班中，随时待命",
+	}
+	u.mu.Lock()
+	idx := u.pokeCount % len(lines)
+	u.pokeCount++
+	u.mu.Unlock()
+	u.showToast(lines[idx])
+}
+
+func moodForState(st protocol.HubState) MascotMood {
+	if !st.Connected || st.Paused {
+		return MoodSleepy
+	}
+	for _, c := range latestConflictsPerPair(st.Conflicts) {
+		if c.Status == protocol.ConflictText || c.Status == protocol.ConflictSemantic || c.Status == protocol.ConflictBoth {
+			return MoodShocked
+		}
+	}
+	if hasRunningTasks(st) {
+		return MoodThinking
+	}
+	return MoodHappy
+}
+
+func mascotEmoji(m MascotMood) string {
+	switch m {
+	case MoodThinking:
+		return "🧐"
+	case MoodShocked:
+		return "😱"
+	case MoodSleepy:
+		return "😴"
+	default:
+		return "😊"
+	}
 }
 
 func statusDotColor(th *ui.Theme, st protocol.HubState) ui.Color {
