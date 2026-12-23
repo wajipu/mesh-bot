@@ -24,11 +24,13 @@ type appUI struct {
 	ag     *agent.Agent
 	flyout *mygo.Window
 
-	mu        sync.RWMutex
-	state     protocol.HubState
-	activeTab int // 0: 总览, 1: 冲突, 2: 自检, 3: 日志, 4: 设置
-	toastText string
-	toastExp  time.Time
+	mu         sync.RWMutex
+	state      protocol.HubState
+	activeTab  int // 0: 总览, 1: 冲突, 2: 自检, 3: 日志, 4: 设置
+	modelDraft string
+	modelInit  bool
+	toastText  string
+	toastExp   time.Time
 }
 
 // Run launches the pure-Go MyGo macOS status bar Popover application backed by the given Agent.
@@ -656,7 +658,11 @@ func (u *appUI) renderSettingsTab(c *ui.Context, th *ui.Theme, cfg config.Config
 	})
 
 	u.sectionHeader(c, th, "本地 AI CLI", "", nil)
-	ui.Column(c).FillWidth().Padding(10, 12).Radius(10).Background(cardBg).Border(1, cardBorder).Gap(8).Children(func() {
+	if !u.modelInit {
+		u.modelDraft = cfg.ReviewModel
+		u.modelInit = true
+	}
+	ui.Column(c).FillWidth().Padding(10, 12).Radius(10).Background(cardBg).Border(1, cardBorder).Gap(10).Children(func() {
 		selected := cfg.AICLI
 		opts := []string{"auto", "codex", "claude", "agy", "pi", "opencode", "gemini", "mock", "disabled"}
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
@@ -669,6 +675,61 @@ func (u *appUI) renderSettingsTab(c *ui.Context, th *ui.Theme, cfg config.Config
 				u.showToast("已切换 AI CLI: " + selected)
 			}
 		})
+
+		ui.Divider(c)
+
+		// Custom Model Input
+		ui.Column(c).FillWidth().Gap(5).Children(func() {
+			ui.Text(c, "自定义模型（留空使用 CLI 默认模型）").FontSize(11.5).TextColor(th.TextMuted)
+			saveModel := func() {
+				trimmed := strings.TrimSpace(u.modelDraft)
+				u.modelDraft = trimmed
+				u.ag.UpdatePolicy(func(c *config.Config) { c.ReviewModel = trimmed })
+				if trimmed == "" {
+					u.showToast("已恢复使用 CLI 默认模型")
+				} else {
+					u.showToast("已保存自定义模型: " + trimmed)
+				}
+			}
+			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+				inp := ui.TextInput(c, &u.modelDraft).Placeholder("例如 gpt-6.2-sol / claude-sonnet-4-5").Grow(1)
+				if inp.Submitted() {
+					saveModel()
+				}
+				if ui.Button(c, "保存").Clicked() {
+					saveModel()
+				}
+			})
+		})
+
+		// Reasoning Effort + Fallback CLI
+		effort := emptyOr(cfg.ReasoningEffort, "medium")
+		effortOpts := []string{"low", "medium", "high"}
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+			ui.Text(c, "推理强度").FontSize(12).TextColor(th.Text)
+			if ui.Select(c, &effort, effortOpts).Changed() {
+				u.ag.UpdatePolicy(func(c *config.Config) { c.ReasoningEffort = effort })
+				u.showToast("推理强度已设为: " + effort)
+			}
+		})
+
+		fb := cfg.FallbackAgent
+		if fb == "" {
+			fb = "无"
+		}
+		fbOpts := []string{"无", "codex", "claude", "agy", "pi", "opencode", "gemini"}
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+			ui.Text(c, "失败兜底 CLI").FontSize(12).TextColor(th.Text)
+			if ui.Select(c, &fb, fbOpts).Changed() {
+				val := fb
+				if val == "无" {
+					val = ""
+				}
+				u.ag.UpdatePolicy(func(c *config.Config) { c.FallbackAgent = val })
+				u.showToast("兜底 CLI 已设为: " + fb)
+			}
+		})
+
 		ui.Text(c, fmt.Sprintf("并发上限 %d  ·  超时 %ds  ·  Diff 上限 %d 字符", cfg.Concurrency, cfg.AITimeoutSec, cfg.MaxDiffChars)).
 			FontSize(11).TextColor(th.TextMuted)
 	})
