@@ -197,6 +197,9 @@ func Load(path string) (*Config, error) {
 	if cfg.CustomAgents == nil {
 		cfg.CustomAgents = map[string]CustomAgentConfig{}
 	}
+	if len(cfg.Yunxiao.ScanRoots) == 0 {
+		cfg.Yunxiao.ScanRoots = yunxiao.DefaultConfig().ScanRoots
+	}
 	return cfg, nil
 }
 
