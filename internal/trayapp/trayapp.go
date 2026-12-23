@@ -1043,10 +1043,7 @@ func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, do
 							}
 							if card.isLinked && card.issueKey != "" {
 								iKey := card.issueKey
-								closeBox := ui.Box(c).Padding(0, 5).Radius(4).Background(subtleBg).Children(func() {
-									ui.Text(c, "×").FontSize(11).Bold().TextColor(th.TextMuted)
-								})
-								if closeBox.Clicked() {
+								if ui.Button(c, "×").Clicked() {
 									if err := u.ag.UnlinkIssueFromRepo(iKey); err != nil {
 										u.showToast(err.Error())
 									} else {
@@ -1055,10 +1052,7 @@ func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, do
 								}
 							} else if card.rawItem != nil {
 								raw := *card.rawItem
-								bindBox := ui.Box(c).Padding(1, 5).Radius(4).Background(subtleBg).Children(func() {
-									ui.Text(c, "关联").FontSize(9).TextColor(th.Accent)
-								})
-								if bindBox.Clicked() {
+								if ui.Button(c, "关联").Clicked() {
 									if err := u.ag.LinkIssueToRepo("", raw); err != nil {
 										u.showToast(err.Error())
 									} else {
