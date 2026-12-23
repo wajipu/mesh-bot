@@ -689,6 +689,10 @@ func buildAgentTaskPrompt(card *taskCard) string {
 	return b.String()
 }
 
+func isBlockedStatus(status string) bool {
+	return strings.Contains(status, "阻塞") || strings.Contains(strings.ToLower(status), "block")
+}
+
 func appendUniqueMember(list []string, name string) []string {
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -1068,6 +1072,17 @@ func (u *appUI) renderKanbanTab(c *ui.Context, th *ui.Theme, st protocol.HubStat
 		ui.Text(c, "👤 "+idLabel).FontSize(10.5).TextColor(th.TextMuted)
 	})
 
+	// Sort blocked cards to the top of 待处理 so blockers stand out immediately
+	var blockedFirst, normalTodo []*taskCard
+	for _, tc := range todoCards {
+		if isBlockedStatus(tc.issueStatus) {
+			blockedFirst = append(blockedFirst, tc)
+		} else {
+			normalTodo = append(normalTodo, tc)
+		}
+	}
+	todoCards = append(blockedFirst, normalTodo...)
+
 	// 3-Column Trello-style Kanban Board
 	colBg := ui.RGBA(255, 255, 255, 0.03)
 	if !th.Dark {
@@ -1103,7 +1118,16 @@ func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, do
 		}
 		for _, tc := range cards[:maxCards] {
 			card := tc
-			ui.Column(c).FillWidth().Padding(9, 10).Radius(9).Background(cardBg).Border(1, cardBorder).Gap(7).Children(func() {
+			blocked := isBlockedStatus(card.issueStatus)
+			thisBorder := cardBorder
+			thisBg := cardBg
+			if blocked {
+				thisBorder = th.Danger
+				thisBorder.A = 165
+				thisBg = th.Danger
+				thisBg.A = 18
+			}
+			ui.Column(c).FillWidth().Padding(9, 10).Radius(9).Background(thisBg).Border(1, thisBorder).Gap(7).Children(func() {
 				// ── 1. 任务头 (云效工单 / 分支任务，清爽双行布局，不挤压变形) ──
 				ui.Column(c).FillWidth().Gap(4).Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(4).Children(func() {
@@ -1139,7 +1163,14 @@ func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, do
 						})
 					})
 
-					if card.issueType != "" || card.issueStatus != "" {
+					if blocked {
+						ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+							u.pill(c, "🚧 已阻塞", th.Danger, th.Dark)
+							if card.issueType != "" {
+								ui.Text(c, card.issueType).FontSize(10).TextColor(th.TextMuted)
+							}
+						})
+					} else if card.issueType != "" || card.issueStatus != "" {
 						var metaParts []string
 						if card.issueType != "" {
 							metaParts = append(metaParts, card.issueType)
@@ -1301,6 +1332,16 @@ func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, do
 								}
 							})
 						}
+					})
+				} else if blocked {
+					note := u.ag.IssueNote(card.issueKey)
+					if note == "" {
+						note = "任务已阻塞，等待前置依赖或团队在飞书群确认"
+					}
+					blkBg := th.Danger
+					blkBg.A = 28
+					ui.Box(c).FillWidth().Padding(5, 7).Radius(6).Background(blkBg).Children(func() {
+						ui.Text(c, "🚧 "+truncateHead(note, 56)).FontSize(9.5).TextColor(th.Text)
 					})
 				} else {
 					ui.Text(c, "等待首次提交或点击「重检」生成 Bot 回复").FontSize(9.5).TextColor(th.TextMuted)

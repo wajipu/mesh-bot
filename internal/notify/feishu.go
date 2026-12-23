@@ -11,6 +11,9 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -31,6 +34,7 @@ import (
 // Single-person review reminders stay in the local status bar and are NOT sent to Feishu.
 type FeishuConfig struct {
 	Enabled             bool   `json:"enabled"`
+	UseLarkCLI          bool   `json:"use_lark_cli,omitempty"` // Prefer local personal lark-cli agent so each dev's Bot speaks with their own identity
 	AppID               string `json:"app_id,omitempty"`
 	AppSecret           string `json:"app_secret,omitempty"`
 	ChatID              string `json:"chat_id,omitempty"`
@@ -64,14 +68,15 @@ type FeishuClient struct {
 	sdkClient  *lark.Client
 }
 
-// NewFeishuClient constructs a FeishuClient. Returns nil if disabled or neither App nor Webhook is configured.
+// NewFeishuClient constructs a FeishuClient. Returns nil if disabled or no transport (lark-cli / App / Webhook) is configured.
 func NewFeishuClient(cfg FeishuConfig) *FeishuClient {
 	if !cfg.Enabled {
 		return nil
 	}
+	hasLarkCLI := strings.TrimSpace(cfg.ChatID) != "" && resolveLarkCLIBin() != ""
 	hasApp := strings.TrimSpace(cfg.AppID) != "" && strings.TrimSpace(cfg.AppSecret) != ""
 	hasWebhook := strings.TrimSpace(cfg.WebhookURL) != ""
-	if !hasApp && !hasWebhook {
+	if !hasLarkCLI && !hasApp && !hasWebhook {
 		return nil
 	}
 	var sdk *lark.Client
@@ -463,10 +468,75 @@ func (c *FeishuClient) SendTestCard(ctx context.Context, sender string) error {
 }
 
 func (c *FeishuClient) sendCard(ctx context.Context, title, template, markdown string, actions []any) error {
+	chatID := strings.TrimSpace(c.cfg.ChatID)
+	// Prefer local developer's own lark-cli agent when enabled (or when no shared App credentials exist)
+	// so every teammate's Bot speaks in the group with their own recognizable CLI Agent identity!
+	if chatID != "" && (c.cfg.UseLarkCLI || !c.IsAppMode()) && resolveLarkCLIBin() != "" {
+		if err := c.sendCardViaLarkCLI(ctx, chatID, title, template, markdown, actions); err == nil {
+			return nil
+		}
+	}
 	if c.IsAppMode() {
-		return c.sendCardToChat(ctx, strings.TrimSpace(c.cfg.ChatID), title, template, markdown, actions)
+		return c.sendCardToChat(ctx, chatID, title, template, markdown, actions)
 	}
 	return c.sendViaWebhook(ctx, title, template, markdown)
+}
+
+func resolveLarkCLIBin() string {
+	if p, err := exec.LookPath("lark-cli"); err == nil {
+		return p
+	}
+	home, _ := os.UserHomeDir()
+	for _, p := range []string{
+		"/opt/homebrew/bin/lark-cli",
+		"/usr/local/bin/lark-cli",
+		filepath.Join(home, ".local", "bin", "lark-cli"),
+	} {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
+
+func (c *FeishuClient) sendCardViaLarkCLI(ctx context.Context, chatID, title, template, markdown string, actions []any) error {
+	bin := resolveLarkCLIBin()
+	if bin == "" {
+		return fmt.Errorf("未找到 lark-cli")
+	}
+	// lark-cli interactive cards should not carry Enterprise-App-only callback buttons unless URL buttons
+	var urlActions []any
+	for _, a := range actions {
+		if m, ok := a.(map[string]any); ok {
+			if _, hasURL := m["url"]; hasURL {
+				urlActions = append(urlActions, a)
+			}
+		}
+	}
+	cardBytes, err := json.Marshal(buildCardMap(title, template, markdown, urlActions))
+	if err != nil {
+		return err
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(runCtx, bin,
+		"im", "+messages-send",
+		"--chat-id", chatID,
+		"--as", "bot",
+		"--msg-type", "interactive",
+		"--content", string(cardBytes),
+	)
+	home, _ := os.UserHomeDir()
+	cmd.Env = append(os.Environ(),
+		"PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:"+filepath.Join(home, ".local", "bin")+":"+os.Getenv("PATH"),
+	)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("lark-cli send failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
+	}
+	return nil
 }
 
 func (c *FeishuClient) sendCardToChat(ctx context.Context, chatID, title, template, markdown string, actions []any) error {

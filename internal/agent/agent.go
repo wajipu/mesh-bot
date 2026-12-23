@@ -53,6 +53,7 @@ type Agent struct {
 	pendingSince  map[string]time.Time
 	activeReviews map[string]inFlightReview // repoID -> currently running self-review
 	repoSessions  map[string]string         // repoPath -> last bound agent_session (e.g. agy:<id>)
+	issueNotes    map[string]string         // serialNumber -> latest stage/blocked note
 	repoIDToPath  map[string]string
 	onUpdate      UpdateHandler
 	cancel        context.CancelFunc
@@ -95,6 +96,7 @@ func New(cfg *config.Config, cfgPath string) *Agent {
 		pendingSince:  make(map[string]time.Time),
 		activeReviews: make(map[string]inFlightReview),
 		repoSessions:  make(map[string]string),
+		issueNotes:    make(map[string]string),
 		repoIDToPath:  make(map[string]string),
 		state: protocol.HubState{
 			HubURL:    cfg.HubURL,
@@ -611,6 +613,9 @@ func (a *Agent) UpdateIssueStage(ctx context.Context, repoPath, workitemID, stag
 
 	// Persist new stage to local repo config so Kanban updates immediately
 	a.mu.Lock()
+	if strings.TrimSpace(summary) != "" && serial != "" {
+		a.issueNotes[serial] = strings.TrimSpace(summary)
+	}
 	for i := range a.cfg.Repos {
 		if a.cfg.Repos[i].LinkedIssueID == wiID || (serial != "" && a.cfg.Repos[i].LinkedIssueKey == serial) {
 			a.cfg.Repos[i].LinkedIssueID = wiID
@@ -656,6 +661,13 @@ func (a *Agent) UpdateIssueStage(ctx context.Context, repoPath, workitemID, stag
 		"web_url":       webURL,
 		"feishu_synced": feishuSynced,
 	}, nil
+}
+
+// IssueNote returns the latest stage/blocked summary recorded for a Yunxiao issue key (e.g. UVUN-1901).
+func (a *Agent) IssueNote(serial string) string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.issueNotes[serial]
 }
 
 // CreateYunxiaoMR opens a Yunxiao Codeup Merge Request (PR) targeting the dev branch and pauses (never auto-merges).
