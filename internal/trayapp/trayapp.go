@@ -18,6 +18,7 @@ import (
 	"mesh-bot/internal/config"
 	"mesh-bot/internal/protocol"
 	"mesh-bot/internal/updater"
+	"mesh-bot/internal/yunxiao"
 )
 
 type appUI struct {
@@ -35,6 +36,14 @@ type appUI struct {
 	applyingUpd   bool
 	updateRes     *updater.CheckResult
 	updateErr     string
+	yxPickerOpen  bool
+	yxSearch      string
+	yxLoading     bool
+	yxErr         string
+	yxRepos       []yunxiao.Repository
+	yxBranchRepo  int64
+	yxBranchLoad  bool
+	yxBranches    []yunxiao.Branch
 	toastText     string
 	toastExp      time.Time
 }
@@ -617,24 +626,47 @@ func (u *appUI) renderOverviewTab(c *ui.Context, th *ui.Theme, st protocol.HubSt
 	}
 
 	// Section 2: Watched Projects
-	u.sectionHeader(c, th, fmt.Sprintf("监听项目 (%d/%d)", countEnabledRepos(cfg.Repos), len(cfg.Repos)), "+ 添加项目", func() {
-		go func() {
-			paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-				Title:       "选择要监听的 Git 项目目录",
-				Directory:   true,
-				Multiple:    false,
-				ButtonLabel: "添加监听",
-			})
-			if err != nil || len(paths) == 0 {
-				return
+	ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+		ui.Text(c, fmt.Sprintf("监听项目 (%d/%d)", countEnabledRepos(cfg.Repos), len(cfg.Repos))).
+			FontSize(11.5).Bold().TextColor(th.TextMuted)
+		ui.Row(c).Gap(6).Children(func() {
+			if u.ag.YunxiaoAvailable() {
+				yxLabel := "从云效选择"
+				if u.yxPickerOpen {
+					yxLabel = "收起云效"
+				}
+				if ui.Button(c, yxLabel).Clicked() {
+					u.yxPickerOpen = !u.yxPickerOpen
+					if u.yxPickerOpen && len(u.yxRepos) == 0 && !u.yxLoading {
+						go u.loadYunxiaoRepos(u.yxSearch)
+					}
+				}
 			}
-			if rc, err := u.ag.AddRepo(u.ctx, paths[0], true); err != nil {
-				u.showToast("添加失败: " + err.Error())
-			} else {
-				u.showToast("已添加项目 " + rc.Name)
+			if ui.Button(c, "+ 本地项目").Clicked() {
+				go func() {
+					paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+						Title:       "选择要监听的 Git 项目目录",
+						Directory:   true,
+						Multiple:    false,
+						ButtonLabel: "添加监听",
+					})
+					if err != nil || len(paths) == 0 {
+						return
+					}
+					if rc, err := u.ag.AddRepo(u.ctx, paths[0], true); err != nil {
+						u.showToast("添加失败: " + err.Error())
+					} else {
+						u.showToast("已添加项目 " + rc.Name)
+					}
+				}()
 			}
-		}()
+		})
 	})
+
+	// Inline Yunxiao Codeup Repo Picker
+	if u.yxPickerOpen {
+		u.renderYunxiaoPicker(c, th, cfg, cardBg, cardBorder, subtleBg)
+	}
 
 	if len(cfg.Repos) == 0 {
 		ui.Column(c).FillWidth().Padding(16).Radius(10).Background(subtleBg).Border(1, cardBorder).
@@ -680,15 +712,171 @@ func (u *appUI) renderOverviewTab(c *ui.Context, th *ui.Theme, st protocol.HubSt
 							go u.ag.ScanAndPublishRepo(u.ctx, rc, true)
 							u.showToast("正在扫描 " + rc.Name)
 						}
+						if rc.YunxiaoRepoID > 0 {
+							brLabel := "云效分支"
+							if u.yxBranchRepo == rc.YunxiaoRepoID {
+								brLabel = "收起分支"
+							}
+							if ui.Button(c, brLabel).Clicked() {
+								if u.yxBranchRepo == rc.YunxiaoRepoID {
+									u.yxBranchRepo = 0
+									u.yxBranches = nil
+								} else {
+									u.yxBranchRepo = rc.YunxiaoRepoID
+									go u.loadYunxiaoBranches(rc.YunxiaoRepoID)
+								}
+							}
+						}
 						if ui.Button(c, "移除").Clicked() {
 							go u.ag.RemoveRepo(rc.Path)
 							u.showToast("已移除 " + rc.Name)
 						}
 					})
+					if rc.YunxiaoRepoID > 0 && u.yxBranchRepo == rc.YunxiaoRepoID {
+						u.mu.RLock()
+						bLoad := u.yxBranchLoad
+						branches := append([]yunxiao.Branch(nil), u.yxBranches...)
+						u.mu.RUnlock()
+						ui.Column(c).FillWidth().Padding(6, 8).Radius(6).Background(subtleBg).Gap(4).Children(func() {
+							if bLoad {
+								ui.Text(c, "正在通过 aliyun CLI 拉取云效分支...").FontSize(10.5).TextColor(th.Accent)
+							} else if len(branches) == 0 {
+								ui.Text(c, "暂无远端分支记录").FontSize(10.5).TextColor(th.TextMuted)
+							} else {
+								for _, br := range branches {
+									ui.Column(c).FillWidth().Gap(1).Children(func() {
+										ui.Text(c, fmt.Sprintf("%s  (%s · %s)", br.Name, br.Commit.ShortID, br.Commit.AuthorName)).
+											FontSize(11).Bold().TextColor(th.Text)
+										ui.Text(c, truncatePath(br.Commit.Title, 44)).FontSize(10.5).TextColor(th.TextMuted)
+									})
+								}
+							}
+						})
+					}
 				})
 			}
 		})
 	}
+}
+
+func (u *appUI) loadYunxiaoRepos(search string) {
+	u.mu.Lock()
+	u.yxLoading = true
+	u.yxErr = ""
+	fly := u.flyout
+	u.mu.Unlock()
+	if fly != nil {
+		fly.Invalidate()
+	}
+
+	repos, err := u.ag.ListYunxiaoRepos(u.ctx, search)
+	u.mu.Lock()
+	u.yxLoading = false
+	if err != nil {
+		u.yxErr = err.Error()
+	} else {
+		u.yxRepos = repos
+	}
+	f := u.flyout
+	u.mu.Unlock()
+	if f != nil {
+		f.Invalidate()
+	}
+}
+
+func (u *appUI) loadYunxiaoBranches(repoID int64) {
+	u.mu.Lock()
+	u.yxBranchLoad = true
+	fly := u.flyout
+	u.mu.Unlock()
+	if fly != nil {
+		fly.Invalidate()
+	}
+
+	branches, err := u.ag.ListYunxiaoBranches(u.ctx, repoID)
+	u.mu.Lock()
+	u.yxBranchLoad = false
+	if err == nil {
+		u.yxBranches = branches
+	}
+	f := u.flyout
+	u.mu.Unlock()
+	if f != nil {
+		f.Invalidate()
+	}
+	if err != nil {
+		u.showToast("拉取云效分支失败")
+	}
+}
+
+func (u *appUI) renderYunxiaoPicker(c *ui.Context, th *ui.Theme, cfg config.Config, cardBg, cardBorder, subtleBg ui.Color) {
+	u.mu.RLock()
+	loading := u.yxLoading
+	yxErr := u.yxErr
+	repos := append([]yunxiao.Repository(nil), u.yxRepos...)
+	u.mu.RUnlock()
+
+	watchedSet := make(map[string]bool, len(cfg.Repos))
+	for _, r := range cfg.Repos {
+		watchedSet[r.Path] = true
+	}
+
+	ui.Column(c).FillWidth().Padding(10, 12).Radius(10).Background(cardBg).Border(1, cardBorder).Gap(8).Children(func() {
+		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+			inp := ui.TextInput(c, &u.yxSearch).Placeholder("搜索云效仓库（如 zservice / jongflow）").Grow(1)
+			if inp.Submitted() {
+				go u.loadYunxiaoRepos(u.yxSearch)
+			}
+			if ui.Button(c, "搜索").Clicked() {
+				go u.loadYunxiaoRepos(u.yxSearch)
+			}
+		})
+		if loading {
+			ui.Text(c, "正在通过 aliyun CLI 查询云效代码库...").FontSize(11).TextColor(th.Accent)
+			return
+		}
+		if yxErr != "" {
+			ui.Text(c, yxErr).FontSize(11).TextColor(th.Danger)
+			return
+		}
+		if len(repos) == 0 {
+			ui.Text(c, "未查到匹配的云效仓库").FontSize(11).TextColor(th.TextMuted)
+			return
+		}
+		maxShow := 8
+		if len(repos) < maxShow {
+			maxShow = len(repos)
+		}
+		for _, item := range repos[:maxShow] {
+			repo := item
+			ui.Row(c).FillWidth().Padding(6, 8).Radius(8).Background(subtleBg).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+				ui.Column(c).Gap(1).Grow(1).Children(func() {
+					ui.Text(c, repo.Name).FontSize(12).Bold().TextColor(th.Text)
+					sub := repo.PathWithNamespace
+					if repo.LocalPath != "" {
+						sub = "本机已克隆 · " + truncatePath(repo.LocalPath, 26)
+					}
+					ui.Text(c, sub).FontSize(10).TextColor(th.TextMuted)
+				})
+				if repo.LocalPath != "" {
+					if watchedSet[repo.LocalPath] {
+						u.pill(c, "已监听", th.Success, th.Dark)
+					} else if ui.PrimaryButton(c, "监听").Clicked() {
+						go func() {
+							if _, err := u.ag.AddYunxiaoRepo(u.ctx, repo); err != nil {
+								u.showToast("添加失败: " + err.Error())
+							} else {
+								u.showToast("已加入云效项目 " + repo.Name)
+							}
+						}()
+					}
+				} else if ui.Button(c, "复制SSH").Clicked() {
+					mygo.Clipboard.WriteText(repo.SSHURLToRepo)
+					u.showToast("已复制克隆地址: " + repo.Name)
+				}
+			})
+		}
+	})
 }
 
 func (u *appUI) renderConflictsTab(c *ui.Context, th *ui.Theme, conflicts []protocol.ConflictReport, cardBg, cardBorder, subtleBg ui.Color) {

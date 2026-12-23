@@ -25,6 +25,7 @@ import (
 	"mesh-bot/internal/hub"
 	"mesh-bot/internal/notify"
 	"mesh-bot/internal/protocol"
+	"mesh-bot/internal/yunxiao"
 )
 
 const maxLogLines = 80
@@ -39,6 +40,7 @@ type Agent struct {
 	cfg          *config.Config
 	cfgPath      string
 	runner       *ai.Runner
+	yx           *yunxiao.Client
 	sem          chan struct{}
 	embeddedHub  *hub.Hub
 	localServer  *http.Server
@@ -76,6 +78,7 @@ func New(cfg *config.Config, cfgPath string) *Agent {
 		cfg:          cfg,
 		cfgPath:      cfgPath,
 		runner:       runnerFromConfig(cfg),
+		yx:           yunxiao.NewClient(cfg.Yunxiao),
 		sem:          make(chan struct{}, conc),
 		httpClient:   &http.Client{Timeout: 15 * time.Second},
 		lastFP:       make(map[string]string),
@@ -281,6 +284,58 @@ func (a *Agent) Stop() {
 	if eh != nil {
 		_ = eh.Shutdown(shutdownCtx)
 	}
+}
+
+// YunxiaoAvailable reports whether local `aliyun` CLI is installed.
+func (a *Agent) YunxiaoAvailable() bool {
+	return a.yx != nil && a.yx.Available()
+}
+
+// ListYunxiaoRepos fetches active Yunxiao Codeup repositories matched against local clones.
+func (a *Agent) ListYunxiaoRepos(ctx context.Context, search string) ([]yunxiao.Repository, error) {
+	if a.yx == nil {
+		return nil, fmt.Errorf("云效客户端未初始化")
+	}
+	return a.yx.ListRepositories(ctx, search, 30)
+}
+
+// ListYunxiaoBranches fetches latest updated remote branches for a Yunxiao repository.
+func (a *Agent) ListYunxiaoBranches(ctx context.Context, yxRepoID int64) ([]yunxiao.Branch, error) {
+	if a.yx == nil {
+		return nil, fmt.Errorf("云效客户端未初始化")
+	}
+	return a.yx.ListBranches(ctx, yxRepoID, 8)
+}
+
+// AddYunxiaoRepo adds a matched local clone of a Yunxiao repository to watched repos.
+func (a *Agent) AddYunxiaoRepo(ctx context.Context, yxRepo yunxiao.Repository) (*config.RepoConfig, error) {
+	if yxRepo.LocalPath == "" {
+		return nil, fmt.Errorf("项目 %s 尚未在本机克隆", yxRepo.Name)
+	}
+	rc, err := a.AddRepo(ctx, yxRepo.LocalPath, true)
+	if err != nil {
+		return nil, err
+	}
+	a.mu.Lock()
+	for i := range a.cfg.Repos {
+		if a.cfg.Repos[i].Path == rc.Path {
+			a.cfg.Repos[i].YunxiaoRepoID = yxRepo.ID
+			if yxRepo.Name != "" {
+				a.cfg.Repos[i].Name = yxRepo.Name
+			}
+			cp := a.cfg.Repos[i]
+			rc = &cp
+			break
+		}
+	}
+	cfgCopy := *a.cfg
+	cfgPath := a.cfgPath
+	a.mu.Unlock()
+	if cfgPath != "" {
+		_ = config.Save(cfgPath, &cfgCopy)
+	}
+	a.notifyUI(nil)
+	return rc, nil
 }
 
 // AddRepo adds a local git repo to watch, installs post-commit hook, saves config, and triggers initial sync.

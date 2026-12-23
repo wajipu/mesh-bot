@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 
 	"mesh-bot/internal/notify"
+	"mesh-bot/internal/yunxiao"
 )
 
 // RepoConfig represents a specific local git repository explicitly opted in for monitoring.
@@ -17,6 +18,7 @@ type RepoConfig struct {
 	Path                 string   `json:"path"`
 	RepoID               string   `json:"repo_id,omitempty"` // Auto-derived if empty
 	Name                 string   `json:"name,omitempty"`    // Auto-derived from dir name if empty
+	YunxiaoRepoID        int64    `json:"yunxiao_repo_id,omitempty"`
 	Enabled              *bool    `json:"enabled,omitempty"` // nil means true
 	AutoSelfReview       *bool    `json:"auto_self_review,omitempty"`
 	AutoGuardCheck       *bool    `json:"auto_guard_check,omitempty"`
@@ -96,6 +98,7 @@ type Config struct {
 	IgnoreBranchPrefixes []string            `json:"ignore_branch_prefixes,omitempty"`
 	IgnoreFileGlobs      []string            `json:"ignore_file_globs,omitempty"`
 	Feishu               notify.FeishuConfig `json:"feishu_webhook"`
+	Yunxiao              yunxiao.Config      `json:"yunxiao"`
 
 	Repos []RepoConfig `json:"repos"`
 }
@@ -141,6 +144,7 @@ func Default() *Config {
 		IgnoreBranchPrefixes: []string{"dependabot/", "renovate/"},
 		IgnoreFileGlobs:      []string{"*.lock", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "go.sum", "*.min.js"},
 		Feishu:               notify.DefaultFeishuConfig(),
+		Yunxiao:              yunxiao.DefaultConfig(),
 		Repos:                []RepoConfig{},
 	}
 }

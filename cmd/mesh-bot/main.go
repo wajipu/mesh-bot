@@ -22,6 +22,7 @@ import (
 	"mesh-bot/internal/protocol"
 	"mesh-bot/internal/trayapp"
 	"mesh-bot/internal/updater"
+	"mesh-bot/internal/yunxiao"
 )
 
 func main() {
@@ -53,6 +54,8 @@ func main() {
 		fmt.Println("MeshBot", updater.CurrentLabel())
 	case "update":
 		runUpdate()
+	case "yunxiao":
+		runYunxiao(args)
 	case "-h", "--help", "help":
 		printUsage()
 	default:
@@ -80,6 +83,8 @@ func printUsage() {
   mesh-bot trigger [repo]     手动触发本机 Bot 自检与跨人冲突检测
   mesh-bot status             在终端查看在线队友、评审和冲突状态
   mesh-bot update             检查并拉取最新代码重新编译 MeshBot.app
+  mesh-bot yunxiao repos      通过本机 aliyun CLI 列出云效代码库及本机克隆匹配
+  mesh-bot yunxiao branches   查询指定云效仓库最新活跃分支与提交记录
   mesh-bot version            显示当前版本与 Commit SHA
 
 常用示例:
@@ -334,6 +339,51 @@ func runTrigger(args []string) {
 	}
 	defer resp.Body.Close()
 	fmt.Println("已触发 MeshBot 自检与全员冲突检测。")
+}
+
+func runYunxiao(args []string) {
+	if len(args) == 0 {
+		fmt.Println("用法:\n  mesh-bot yunxiao repos [--search 关键词]\n  mesh-bot yunxiao branches <yunxiao-repo-id>")
+		return
+	}
+	cfg, _ := config.Load(config.DefaultPath())
+	client := yunxiao.NewClient(cfg.Yunxiao)
+	ctx := context.Background()
+
+	switch args[0] {
+	case "repos":
+		fs := flag.NewFlagSet("yunxiao repos", flag.ExitOnError)
+		search := fs.String("search", "", "按仓库名/路径模糊搜索")
+		_ = fs.Parse(args[1:])
+		repos, err := client.ListRepositories(ctx, *search, 30)
+		if err != nil {
+			log.Fatalf("查询云效仓库失败: %v", err)
+		}
+		for _, r := range repos {
+			local := "未克隆"
+			if r.LocalPath != "" {
+				local = "已克隆: " + r.LocalPath
+			}
+			fmt.Printf("  [%d] %-24s  %s\n", r.ID, r.Name, local)
+		}
+	case "branches":
+		if len(args) < 2 {
+			log.Fatalf("请传入云效仓库 ID，例如: mesh-bot yunxiao branches 6002372")
+		}
+		var repoID int64
+		if _, err := fmt.Sscanf(args[1], "%d", &repoID); err != nil || repoID <= 0 {
+			log.Fatalf("无效的仓库 ID: %s", args[1])
+		}
+		branches, err := client.ListBranches(ctx, repoID, 10)
+		if err != nil {
+			log.Fatalf("查询云效分支失败: %v", err)
+		}
+		for _, b := range branches {
+			fmt.Printf("  %-36s  %s  %-10s  %s\n", b.Name, b.Commit.ShortID, b.Commit.AuthorName, b.Commit.Title)
+		}
+	default:
+		log.Fatalf("未知 yunxiao 子命令: %s", args[0])
+	}
 }
 
 func runUpdate() {
