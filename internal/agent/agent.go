@@ -658,6 +658,57 @@ func (a *Agent) UpdateIssueStage(ctx context.Context, repoPath, workitemID, stag
 	}, nil
 }
 
+// CreateYunxiaoMR opens a Yunxiao Codeup Merge Request (PR) targeting the dev branch and pauses (never auto-merges).
+func (a *Agent) CreateYunxiaoMR(ctx context.Context, repoPath, targetBranch, title, description string) (*yunxiao.ChangeRequest, error) {
+	if a.yx == nil || !a.yx.Available() {
+		return nil, fmt.Errorf("本机未检测到 aliyun devops CLI")
+	}
+
+	a.mu.RLock()
+	var targetRepo *config.RepoConfig
+	for i := range a.cfg.Repos {
+		r := a.cfg.Repos[i]
+		if (repoPath != "" && r.Path == repoPath) || (repoPath == "" && r.IsEnabled()) {
+			cp := r
+			targetRepo = &cp
+			break
+		}
+	}
+	a.mu.RUnlock()
+	if targetRepo == nil {
+		return nil, fmt.Errorf("未找到匹配的监听仓库")
+	}
+	if targetRepo.YunxiaoRepoID <= 0 {
+		return nil, fmt.Errorf("仓库 %s 缺少 yunxiao_repo_id，请先通过「从云效选择」关联仓库", targetRepo.Name)
+	}
+
+	st, err := gitops.InspectRepo(ctx, targetRepo.Path, targetRepo.RepoID, targetRepo.Name)
+	if err != nil {
+		return nil, fmt.Errorf("读取本地 Git 分支失败: %w", err)
+	}
+	if strings.TrimSpace(title) == "" {
+		if targetRepo.LinkedIssueKey != "" {
+			title = fmt.Sprintf("[%s] %s", targetRepo.LinkedIssueKey, nonEmpty(targetRepo.LinkedIssueSubject, st.CommitMessage))
+		} else {
+			title = nonEmpty(st.CommitMessage, fmt.Sprintf("Merge %s", st.Branch))
+		}
+	}
+	if strings.TrimSpace(description) == "" {
+		description = fmt.Sprintf("由 MeshBot 在自检通过后创建（源分支 `%s`，待人工确认合并）。", st.Branch)
+	}
+
+	cr, err := a.yx.CreateChangeRequest(ctx, targetRepo.YunxiaoRepoID, st.Branch, targetBranch, title, description, targetRepo.LinkedIssueID)
+	if err != nil {
+		return nil, err
+	}
+	if cr.WebURL == "" && targetRepo.WebURL() != "" && cr.LocalID > 0 {
+		cr.WebURL = fmt.Sprintf("%s/change/%d", strings.TrimRight(targetRepo.WebURL(), "/"), cr.LocalID)
+	}
+	a.addLog("🔀 已创建云效 MR #%d (%s → %s)，等待人工合并: %s", cr.LocalID, cr.SourceBranch, cr.TargetBranch, cr.WebURL)
+	a.notifyUI(nil)
+	return cr, nil
+}
+
 // AddYunxiaoRepo adds a matched local clone of a Yunxiao repository to watched repos,
 // setting its Yunxiao name, ID, and WebURL before triggering the first scan.
 func (a *Agent) AddYunxiaoRepo(ctx context.Context, yxRepo yunxiao.Repository) (*config.RepoConfig, error) {
@@ -1127,6 +1178,35 @@ func (a *Agent) runSelfReview(ctx context.Context, repoPath string, snap protoco
 		a.addLog("🤖 自检完成 %s @ %s [%s] (耗时 %.1fs): %s", snap.RepoName, snap.Branch, final.Status, float64(final.DurationMs)/1000, final.Summary)
 	}
 	_ = a.postJSON(ctx, a.hubURL()+"/api/v1/reviews", final)
+
+	// Automatically post review comment onto the linked Yunxiao workitem (if any)
+	if a.yx != nil && a.yx.Available() {
+		a.mu.RLock()
+		var wiID string
+		for _, r := range a.cfg.Repos {
+			if r.Path == repoPath && r.LinkedIssueID != "" {
+				wiID = r.LinkedIssueID
+				break
+			}
+		}
+		a.mu.RUnlock()
+		if wiID != "" {
+			var cb strings.Builder
+			fmt.Fprintf(&cb, "[MeshBot · %s (%s)] 分支 `%s` 审查结论：**%s**\n\n摘要：%s",
+				snap.DisplayName, usedProv, snap.Branch, final.Status, final.Summary)
+			for i, f := range final.Findings {
+				if i >= 5 {
+					break
+				}
+				fmt.Fprintf(&cb, "\n- [%s] `%s:%d` %s — %s", f.Severity, f.File, f.Line, f.Title, f.Detail)
+			}
+			go func(id, body string) {
+				if cerr := a.yx.AddWorkItemComment(context.Background(), id, body); cerr == nil {
+					a.addLog("💬 已将审查结果评论写入云效工单")
+				}
+			}(wiID, cb.String())
+		}
+	}
 
 	switch final.Status {
 	case protocol.ReviewIssues:
@@ -2026,6 +2106,31 @@ func (a *Agent) startLocalAPI(addr string) error {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	})
+	mux.HandleFunc("/api/v1/mr/create", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			RepoPath     string `json:"repo_path"`
+			TargetBranch string `json:"target_branch"`
+			Title        string `json:"title"`
+			Description  string `json:"description"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		cr, err := a.CreateYunxiaoMR(r.Context(), req.RepoPath, req.TargetBranch, req.Title, req.Description)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":            true,
+			"local_id":      cr.LocalID,
+			"title":         cr.Title,
+			"source_branch": cr.SourceBranch,
+			"target_branch": cr.TargetBranch,
+			"web_url":       cr.WebURL,
+			"paused":        true,
+			"message":       "已创建云效 MR（PR）到开发分支，流程在此暂停，等待人工审核合并。",
+		})
 	})
 
 	a.mu.Lock()

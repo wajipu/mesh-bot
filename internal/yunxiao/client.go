@@ -652,6 +652,108 @@ func (c *Client) ListWorkflowStatuses(ctx context.Context, workitemTypeID string
 	return wf.Statuses, nil
 }
 
+// AddWorkItemComment appends a comment to a Yunxiao Projex workitem.
+func (c *Client) AddWorkItemComment(ctx context.Context, workitemID, content string) error {
+	if strings.TrimSpace(workitemID) == "" || strings.TrimSpace(content) == "" {
+		return nil
+	}
+	orgID, err := c.OrganizationID(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = c.run(ctx, "devops", "projex-create-workitem-comment",
+		"--organization-id", orgID,
+		"--id", strings.TrimSpace(workitemID),
+		"--content", strings.TrimSpace(content))
+	return err
+}
+
+// ChangeRequest represents a created Yunxiao Codeup Merge Request (PR).
+type ChangeRequest struct {
+	LocalID      int64  `json:"localId"`
+	Title        string `json:"title"`
+	SourceBranch string `json:"sourceBranch"`
+	TargetBranch string `json:"targetBranch"`
+	Status       string `json:"status"`
+	WebURL       string `json:"webUrl"`
+	DetailURL    string `json:"detailUrl"`
+}
+
+// CreateChangeRequest opens a Yunxiao Codeup Merge Request (PR) without merging it.
+func (c *Client) CreateChangeRequest(ctx context.Context, repoID int64, sourceBranch, targetBranch, title, description, workItemID string) (*ChangeRequest, error) {
+	if repoID <= 0 {
+		return nil, fmt.Errorf("缺少云效代码库 ID（yunxiao_repo_id）")
+	}
+	sourceBranch = strings.TrimSpace(sourceBranch)
+	if sourceBranch == "" {
+		return nil, fmt.Errorf("源分支不能为空")
+	}
+	orgID, err := c.OrganizationID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	targetBranch = strings.TrimSpace(targetBranch)
+	if targetBranch == "" {
+		// Prefer develop / dev / main / master from remote branches
+		if branches, berr := c.ListBranches(ctx, repoID, 25); berr == nil {
+			branchSet := make(map[string]bool, len(branches))
+			defaultBr := ""
+			for _, br := range branches {
+				branchSet[br.Name] = true
+				if br.DefaultBranch {
+					defaultBr = br.Name
+				}
+			}
+			for _, cand := range []string{"develop", "dev", defaultBr, "main", "master"} {
+				if cand != "" && cand != sourceBranch && branchSet[cand] {
+					targetBranch = cand
+					break
+				}
+			}
+		}
+		if targetBranch == "" {
+			targetBranch = "develop"
+		}
+	}
+	if sourceBranch == targetBranch {
+		return nil, fmt.Errorf("当前已在目标分支 %s，无法向同分支提 MR", targetBranch)
+	}
+	title = strings.TrimSpace(title)
+	if title == "" {
+		title = fmt.Sprintf("Merge %s into %s", sourceBranch, targetBranch)
+	}
+
+	repoIDStr := strconv.FormatInt(repoID, 10)
+	args := []string{
+		"devops", "codeup-create-change-request",
+		"--organization-id", orgID,
+		"--repository-id", repoIDStr,
+		"--source-project-id", repoIDStr,
+		"--target-project-id", repoIDStr,
+		"--source-branch", sourceBranch,
+		"--target-branch", targetBranch,
+		"--title", title,
+	}
+	if strings.TrimSpace(description) != "" {
+		args = append(args, "--description", strings.TrimSpace(description))
+	}
+	if strings.TrimSpace(workItemID) != "" {
+		args = append(args, "--work-item-ids", strings.TrimSpace(workItemID))
+	}
+	out, err := c.run(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
+	var cr ChangeRequest
+	if err := json.Unmarshal(out, &cr); err != nil {
+		return nil, fmt.Errorf("解析云效 MR 返回失败: %w", err)
+	}
+	if cr.WebURL == "" && cr.DetailURL != "" {
+		cr.WebURL = cr.DetailURL
+	}
+	return &cr, nil
+}
+
 // UpdateWorkItemStage transitions a Yunxiao workitem to a target stage (by Chinese/English name or alias)
 // and optionally posts a progress comment.
 func (c *Client) UpdateWorkItemStage(ctx context.Context, workitemID, workitemTypeID, stage, comment string) (*WorkflowStatus, error) {

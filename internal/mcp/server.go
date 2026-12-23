@@ -163,13 +163,13 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "mesh_review_local",
-			"description": "异步触发本地仓库的代码自检与全员跨人冲突检测。默认异步秒返（wait=false），并可绑定当前 agent_session（如 agy:<id> / claude:<id> / codex:<id>），以便自动修复 Loop 优先恢复原会话上下文。",
+			"description": "触发本地仓库的代码自检与跨人冲突检测。支持 wait=true 等待审查完成并直接返回类似 koklam-pr-bot 的精简结构化结论（verdict: PASS / CHANGES_REQUESTED / NEEDS_DECISION、findings、fix_prompt、conflicts），也支持 wait=false 异步秒返。",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"repo_path":     map[string]any{"type": "string", "description": "本地 Git 仓库绝对路径（留空则扫描所有已启用的监听项目）"},
 					"agent_session": map[string]any{"type": "string", "description": "可选：发起本次改动的 Agent 会话标识，如 agy:<id>、claude:<id>、codex:<id>"},
-					"wait":          map[string]any{"type": "boolean", "description": "是否等待结果返回（默认 false 异步秒返）"},
+					"wait":          map[string]any{"type": "boolean", "description": "是否等待审查完成并返回精简 verdict（推荐 true；默认 false 异步秒返）"},
 				},
 			},
 		},
@@ -244,6 +244,19 @@ func toolDefinitions() []map[string]any {
 				},
 			},
 		},
+		{
+			"name":        "mesh_create_mr",
+			"description": "在自检通过后，向云效 Codeup 开发分支创建合并请求（MR/PR，自动关联当前项目绑定的云效工单），创建后流程暂停，不自动合并。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"repo_path":     map[string]any{"type": "string", "description": "本地 Git 仓库绝对路径"},
+					"target_branch": map[string]any{"type": "string", "description": "目标开发分支（留空则自动选择 develop / dev / main / master）"},
+					"title":         map[string]any{"type": "string", "description": "可选：MR 标题"},
+					"description":   map[string]any{"type": "string", "description": "可选：MR 描述"},
+				},
+			},
+		},
 	}
 }
 
@@ -277,18 +290,20 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 				"message":       "已异步触发本地自检与队友护盘对比，可继续工作或稍后调用 mesh_status 查看结果。",
 			}, false
 		}
-		// Optional synchronous wait up to 60s
-		deadline := time.Now().Add(60 * time.Second)
-		time.Sleep(1500 * time.Millisecond)
+		// Synchronous wait up to 180s and return a concise koklam-pr-bot-style structured verdict
+		deadline := time.Now().Add(180 * time.Second)
+		time.Sleep(2 * time.Second)
 		for time.Now().Before(deadline) {
 			st, err := s.fetchState(ctx)
 			if err == nil && !anyRunning(st) {
-				return st, false
+				return buildReviewVerdict(st), false
 			}
-			time.Sleep(1500 * time.Millisecond)
+			time.Sleep(2 * time.Second)
 		}
 		st, _ := s.fetchState(ctx)
-		return map[string]any{"timeout": true, "state": st}, false
+		out := buildReviewVerdict(st)
+		out["timeout"] = true
+		return out, false
 
 	case "mesh_check_conflicts":
 		wait, _ := args["wait"].(bool)
@@ -387,6 +402,18 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		}
 		return resp, false
 
+	case "mesh_create_mr":
+		resp, err := s.postLocal(ctx, "/api/v1/mr/create", map[string]any{
+			"repo_path":     args["repo_path"],
+			"target_branch": args["target_branch"],
+			"title":         args["title"],
+			"description":   args["description"],
+		})
+		if err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+		return resp, false
+
 	default:
 		return map[string]any{"error": "unknown tool: " + name}, true
 	}
@@ -434,6 +461,59 @@ func (s *Server) postLocal(ctx context.Context, path string, payload any) (map[s
 	var out map[string]any
 	_ = json.Unmarshal(raw, &out)
 	return out, nil
+}
+
+func buildReviewVerdict(st *protocol.HubState) map[string]any {
+	out := map[string]any{
+		"verdict": "PASS",
+	}
+	if st == nil {
+		return out
+	}
+
+	var activeConflicts []protocol.ConflictReport
+	for _, c := range st.Conflicts {
+		if c.Status == protocol.ConflictText || c.Status == protocol.ConflictSemantic || c.Status == protocol.ConflictBoth {
+			activeConflicts = append(activeConflicts, c)
+		}
+	}
+	if len(activeConflicts) > 0 {
+		out["conflicts"] = activeConflicts
+	}
+
+	if len(st.Reviews) > 0 {
+		r := st.Reviews[0]
+		out["report_id"] = r.ReportID
+		out["repo"] = r.RepoName
+		out["branch"] = r.Branch
+		out["provider"] = r.Provider
+		out["summary"] = r.Summary
+		out["findings"] = r.Findings
+		out["fix_prompt"] = r.FixPrompt
+		if r.LinkedIssue != nil {
+			out["linked_issue"] = r.LinkedIssue
+		}
+		switch r.Status {
+		case protocol.ReviewPass:
+			if len(activeConflicts) > 0 {
+				out["verdict"] = "CHANGES_REQUESTED"
+				out["next_action"] = "代码自检通过但存在跨人冲突，请先与队友对齐冲突后再提 MR。"
+			} else {
+				out["verdict"] = "PASS"
+				out["next_action"] = "自检与护盘均已通过，可调用 mesh_create_mr 向开发分支创建云效 MR（创建后暂停等待人工合并）。"
+			}
+		case protocol.ReviewNeedsDecision:
+			out["verdict"] = "NEEDS_DECISION"
+			out["next_action"] = "需要业务/接口拍板，请向用户确认。"
+		case protocol.ReviewError:
+			out["verdict"] = "ERROR"
+			out["next_action"] = "审查执行异常，请检查本地 AI CLI 或重试。"
+		default:
+			out["verdict"] = "CHANGES_REQUESTED"
+			out["next_action"] = "请将 findings 修复项返回给用户/开发 Agent 修复，修复提交后再次调用 mesh_review_local 复审。"
+		}
+	}
+	return out
 }
 
 func anyRunning(st *protocol.HubState) bool {
