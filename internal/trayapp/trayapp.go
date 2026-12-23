@@ -2,7 +2,6 @@ package trayapp
 
 import (
 	"context"
-	_ "embed"
 	"fmt"
 	"log"
 	"net"
@@ -20,9 +19,6 @@ import (
 	"mesh-bot/internal/protocol"
 	"mesh-bot/internal/updater"
 )
-
-//go:embed logo-notif.png
-var notifLogoPNG []byte
 
 type appUI struct {
 	ctx    context.Context
@@ -1064,7 +1060,6 @@ func sendDesktopNotification(notif *protocol.Notification) {
 		Title:    notif.Title,
 		Subtitle: notif.Subtitle,
 		Body:     notif.Body,
-		Image:    notifLogoPNG,
 	})
 	if err := n.Show(); err != nil {
 		log.Printf("[trayapp] native notification failed (%v), falling back to osascript", err)
