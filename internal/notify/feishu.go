@@ -261,6 +261,75 @@ func (c *FeishuClient) handleMessage(ctx context.Context, event *larkim.P2Messag
 	return nil
 }
 
+// IssueStageEvent carries a Yunxiao Bot task stage transition for Feishu group sync.
+type IssueStageEvent struct {
+	SerialNumber string
+	Subject      string
+	WebURL       string
+	RepoName     string
+	Branch       string
+	ActorName    string
+	PrevStage    string
+	NewStage     string
+	Summary      string
+}
+
+// SendIssueStageCard pushes a stage-transition card for a Bot-managed Yunxiao issue to the Feishu group.
+func (c *FeishuClient) SendIssueStageCard(ctx context.Context, ev IssueStageEvent) error {
+	template := "blue"
+	emoji := "🔄"
+	switch {
+	case strings.Contains(ev.NewStage, "完成") || strings.Contains(ev.NewStage, "解决"):
+		template = "green"
+		emoji = "✅"
+	case strings.Contains(ev.NewStage, "阻塞"):
+		template = "red"
+		emoji = "🚧"
+	case strings.Contains(ev.NewStage, "取消"):
+		template = "grey"
+		emoji = "⏹️"
+	case strings.Contains(ev.NewStage, "处理中") || strings.Contains(ev.NewStage, "进行中"):
+		template = "blue"
+		emoji = "🚀"
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "**任务**：`%s` %s\n", ev.SerialNumber, ev.Subject)
+	if ev.PrevStage != "" && ev.PrevStage != ev.NewStage {
+		fmt.Fprintf(&b, "**阶段流转**：%s  →  **%s**\n", ev.PrevStage, ev.NewStage)
+	} else {
+		fmt.Fprintf(&b, "**当前阶段**：**%s**\n", ev.NewStage)
+	}
+	if ev.RepoName != "" {
+		if ev.Branch != "" {
+			fmt.Fprintf(&b, "**代码仓**：`%s` @ `%s`\n", ev.RepoName, ev.Branch)
+		} else {
+			fmt.Fprintf(&b, "**代码仓**：`%s`\n", ev.RepoName)
+		}
+	}
+	if ev.ActorName != "" {
+		fmt.Fprintf(&b, "**执行 Bot / 负责人**：%s\n", ev.ActorName)
+	}
+	if strings.TrimSpace(ev.Summary) != "" {
+		fmt.Fprintf(&b, "\n**阶段进展**：\n> %s\n", strings.TrimSpace(ev.Summary))
+	}
+
+	var actions []any
+	if strings.TrimSpace(ev.WebURL) != "" {
+		actions = []any{
+			map[string]any{
+				"tag":  "button",
+				"type": "primary",
+				"text": map[string]any{"tag": "plain_text", "content": "打开云效工单"},
+				"url":  ev.WebURL,
+			},
+		}
+	}
+
+	title := fmt.Sprintf("%s 任务阶段更新 · %s（%s）", emoji, ev.SerialNumber, ev.NewStage)
+	return c.sendCard(ctx, title, template, b.String(), actions)
+}
+
 // SendConflictCard pushes a structured interactive card for a cross-peer conflict.
 func (c *FeishuClient) SendConflictCard(ctx context.Context, rep protocol.ConflictReport) error {
 	template := "red"

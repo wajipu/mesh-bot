@@ -343,6 +343,7 @@ func (a *Agent) LinkIssueToRepo(repoPath string, item yunxiao.WorkItem) error {
 	found := false
 	for i := range a.cfg.Repos {
 		if a.cfg.Repos[i].Path == repoPath || (repoPath == "" && a.cfg.Repos[i].IsEnabled()) {
+			a.cfg.Repos[i].LinkedIssueID = item.ID
 			a.cfg.Repos[i].LinkedIssueKey = item.SerialNumber
 			a.cfg.Repos[i].LinkedIssueSubject = item.Subject
 			a.cfg.Repos[i].LinkedIssueURL = item.WebURL
@@ -355,6 +356,7 @@ func (a *Agent) LinkIssueToRepo(repoPath string, item yunxiao.WorkItem) error {
 			if a.cfg.Repos[i].LinkedIssueType == "" {
 				a.cfg.Repos[i].LinkedIssueType = item.CategoryID
 			}
+			a.cfg.Repos[i].LinkedIssueTypeID = item.WorkitemType.ID
 			found = true
 			break
 		}
@@ -371,6 +373,212 @@ func (a *Agent) LinkIssueToRepo(repoPath string, item yunxiao.WorkItem) error {
 	a.addLog("🔗 已关联云效工作项 %s (%s)", item.SerialNumber, item.Subject)
 	a.notifyUI(nil)
 	return nil
+}
+
+// UnlinkIssueFromRepo removes the linked Yunxiao work item from a watched repository (by path or issue key).
+func (a *Agent) UnlinkIssueFromRepo(repoPathOrIssueKey string) error {
+	a.mu.Lock()
+	var unlinkedKey string
+	for i := range a.cfg.Repos {
+		r := &a.cfg.Repos[i]
+		if repoPathOrIssueKey == "" || r.Path == repoPathOrIssueKey || r.LinkedIssueKey == repoPathOrIssueKey || r.LinkedIssueID == repoPathOrIssueKey {
+			if r.LinkedIssueKey != "" {
+				unlinkedKey = r.LinkedIssueKey
+				r.LinkedIssueID = ""
+				r.LinkedIssueKey = ""
+				r.LinkedIssueSubject = ""
+				r.LinkedIssueURL = ""
+				r.LinkedIssueAssignee = ""
+				r.LinkedIssueStatus = ""
+				r.LinkedIssueType = ""
+				r.LinkedIssueTypeID = ""
+			}
+		}
+	}
+	cfgCopy := *a.cfg
+	cfgPath := a.cfgPath
+	a.mu.Unlock()
+	if unlinkedKey == "" {
+		return fmt.Errorf("未找到已关联的工单 %s", repoPathOrIssueKey)
+	}
+	if cfgPath != "" {
+		_ = config.Save(cfgPath, &cfgCopy)
+	}
+	a.addLog("🔓 已取消关联云效工作项 %s", unlinkedKey)
+	a.notifyUI(nil)
+	return nil
+}
+
+// CreateBotIssue creates a MeshBot-dedicated Yunxiao Task workitem, binds it to the repo,
+// and optionally broadcasts a Feishu group card.
+func (a *Agent) CreateBotIssue(ctx context.Context, repoPath, subject, description string, syncFeishu bool) (*yunxiao.WorkItem, error) {
+	if a.yx == nil || !a.yx.Available() {
+		return nil, fmt.Errorf("本机未检测到 aliyun devops CLI")
+	}
+	item, err := a.yx.CreateBotWorkItem(ctx, subject, description)
+	if err != nil {
+		return nil, err
+	}
+	_ = a.LinkIssueToRepo(repoPath, *item)
+
+	if syncFeishu {
+		a.mu.RLock()
+		fcfg := a.cfg.Feishu
+		actor := a.cfg.DisplayName
+		repoName := ""
+		for _, r := range a.cfg.Repos {
+			if r.Path == repoPath || (repoPath == "" && r.IsEnabled()) {
+				repoName = r.Name
+				break
+			}
+		}
+		a.mu.RUnlock()
+		if fc := notify.NewFeishuClient(fcfg); fc != nil {
+			statusLabel := item.Status.DisplayName
+			if statusLabel == "" {
+				statusLabel = "待处理"
+			}
+			_ = fc.SendIssueStageCard(ctx, notify.IssueStageEvent{
+				SerialNumber: item.SerialNumber,
+				Subject:      item.Subject,
+				WebURL:       item.WebURL,
+				RepoName:     repoName,
+				ActorName:    actor + " 的 Bot",
+				NewStage:     statusLabel,
+				Summary:      description,
+			})
+		}
+	}
+	return item, nil
+}
+
+// UpdateIssueStage transitions a linked Yunxiao workitem's stage, posts an optional comment,
+// updates the local Kanban card, and syncs a stage-update card to the Feishu group.
+func (a *Agent) UpdateIssueStage(ctx context.Context, repoPath, workitemID, stage, summary string, syncFeishu bool) (map[string]any, error) {
+	if a.yx == nil || !a.yx.Available() {
+		return nil, fmt.Errorf("本机未检测到 aliyun devops CLI")
+	}
+
+	a.mu.RLock()
+	var targetRepo *config.RepoConfig
+	for i := range a.cfg.Repos {
+		r := a.cfg.Repos[i]
+		if (repoPath != "" && r.Path == repoPath) ||
+			(workitemID != "" && (r.LinkedIssueID == workitemID || r.LinkedIssueKey == workitemID)) ||
+			(repoPath == "" && workitemID == "" && r.IsEnabled() && r.LinkedIssueKey != "") {
+			cp := r
+			targetRepo = &cp
+			break
+		}
+	}
+	fcfg := a.cfg.Feishu
+	actor := a.cfg.DisplayName
+	a.mu.RUnlock()
+
+	wiID := workitemID
+	wiTypeID := ""
+	prevStage := ""
+	serial := ""
+	subject := ""
+	webURL := ""
+	repoName := ""
+
+	if targetRepo != nil {
+		if wiID == "" {
+			wiID = targetRepo.LinkedIssueID
+		}
+		wiTypeID = targetRepo.LinkedIssueTypeID
+		prevStage = targetRepo.LinkedIssueStatus
+		serial = targetRepo.LinkedIssueKey
+		subject = targetRepo.LinkedIssueSubject
+		webURL = targetRepo.LinkedIssueURL
+		repoName = targetRepo.Name
+	}
+
+	// If we only have serialNumber (e.g. linked before LinkedIssueID was stored), resolve full WorkItem ID
+	if wiID == "" || strings.Contains(wiID, "-") {
+		if serial == "" && strings.Contains(wiID, "-") {
+			serial = wiID
+		}
+		if items, err := a.yx.SearchWorkItems(ctx, "", 30); err == nil {
+			for _, it := range items {
+				if it.SerialNumber == serial {
+					wiID = it.ID
+					wiTypeID = it.WorkitemType.ID
+					subject = it.Subject
+					webURL = it.WebURL
+					if prevStage == "" {
+						prevStage = it.Status.DisplayName
+					}
+					break
+				}
+			}
+		}
+	}
+	if wiID == "" {
+		return nil, fmt.Errorf("未找到已关联的云效工单（请先调用 mesh_create_issue 或在看板关联工单）")
+	}
+
+	comment := ""
+	if strings.TrimSpace(summary) != "" {
+		comment = fmt.Sprintf("[MeshBot · %s] 阶段更新为「%s」：%s", actor, stage, strings.TrimSpace(summary))
+	}
+	matched, err := a.yx.UpdateWorkItemStage(ctx, wiID, wiTypeID, stage, comment)
+	if err != nil {
+		return nil, err
+	}
+	newStage := matched.DisplayName
+	if newStage == "" {
+		newStage = matched.Name
+	}
+
+	// Persist new stage to local repo config so Kanban updates immediately
+	a.mu.Lock()
+	for i := range a.cfg.Repos {
+		if a.cfg.Repos[i].LinkedIssueID == wiID || (serial != "" && a.cfg.Repos[i].LinkedIssueKey == serial) {
+			a.cfg.Repos[i].LinkedIssueID = wiID
+			a.cfg.Repos[i].LinkedIssueTypeID = wiTypeID
+			a.cfg.Repos[i].LinkedIssueStatus = newStage
+		}
+	}
+	cfgCopy := *a.cfg
+	cfgPath := a.cfgPath
+	a.mu.Unlock()
+	if cfgPath != "" {
+		_ = config.Save(cfgPath, &cfgCopy)
+	}
+
+	a.addLog("🔄 工单 %s 阶段已流转: %s → %s", nonEmpty(serial, wiID), nonEmpty(prevStage, "未知"), newStage)
+	a.notifyUI(nil)
+
+	feishuSynced := false
+	if syncFeishu {
+		if fc := notify.NewFeishuClient(fcfg); fc != nil {
+			if ferr := fc.SendIssueStageCard(ctx, notify.IssueStageEvent{
+				SerialNumber: nonEmpty(serial, wiID),
+				Subject:      subject,
+				WebURL:       webURL,
+				RepoName:     repoName,
+				ActorName:    actor + " 的 Bot",
+				PrevStage:    prevStage,
+				NewStage:     newStage,
+				Summary:      summary,
+			}); ferr == nil {
+				feishuSynced = true
+				a.addLog("📣 已同步阶段流转卡片到飞书群 (%s → %s)", nonEmpty(serial, wiID), newStage)
+			}
+		}
+	}
+
+	return map[string]any{
+		"ok":            true,
+		"workitem_id":   wiID,
+		"serial_number": serial,
+		"prev_stage":    prevStage,
+		"new_stage":     newStage,
+		"web_url":       webURL,
+		"feishu_synced": feishuSynced,
+	}, nil
 }
 
 // AddYunxiaoRepo adds a matched local clone of a Yunxiao repository to watched repos,
@@ -1682,6 +1890,66 @@ func (a *Agent) startLocalAPI(addr string) error {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 	})
+	mux.HandleFunc("/api/v1/issues/create", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			RepoPath    string `json:"repo_path"`
+			Subject     string `json:"subject"`
+			Description string `json:"description"`
+			SyncFeishu  *bool  `json:"sync_feishu"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		syncFeishu := true
+		if req.SyncFeishu != nil {
+			syncFeishu = *req.SyncFeishu
+		}
+		item, err := a.CreateBotIssue(r.Context(), req.RepoPath, req.Subject, req.Description, syncFeishu)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":            true,
+			"workitem_id":   item.ID,
+			"serial_number": item.SerialNumber,
+			"subject":       item.Subject,
+			"status":        item.Status.DisplayName,
+			"web_url":       item.WebURL,
+		})
+	})
+	mux.HandleFunc("/api/v1/issues/stage", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			RepoPath   string `json:"repo_path"`
+			WorkitemID string `json:"workitem_id"`
+			Stage      string `json:"stage"`
+			Summary    string `json:"summary"`
+			SyncFeishu *bool  `json:"sync_feishu"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		syncFeishu := true
+		if req.SyncFeishu != nil {
+			syncFeishu = *req.SyncFeishu
+		}
+		res, err := a.UpdateIssueStage(r.Context(), req.RepoPath, req.WorkitemID, req.Stage, req.Summary, syncFeishu)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(res)
+	})
+	mux.HandleFunc("/api/v1/issues/unlink", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Target string `json:"target"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if err := a.UnlinkIssueFromRepo(req.Target); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	})
 
 	a.mu.Lock()
 	a.localServer = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
@@ -1750,6 +2018,13 @@ func allFilesIgnored(files, globs []string) bool {
 		}
 	}
 	return true
+}
+
+func nonEmpty(v, fallback string) string {
+	if strings.TrimSpace(v) == "" {
+		return fallback
+	}
+	return v
 }
 
 func appendLiveLine(lines []string, line string, maxLines int) []string {

@@ -205,6 +205,45 @@ func toolDefinitions() []map[string]any {
 				"required": []string{"report_id"},
 			},
 		},
+		{
+			"name":        "mesh_create_issue",
+			"description": "在云效 Projex 创建一条机器人专属任务（自动加 [MeshBot] 前缀），自动绑定到当前监听项目与看板，并默认同步任务卡片到飞书群。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"subject":     map[string]any{"type": "string", "description": "任务标题"},
+					"description": map[string]any{"type": "string", "description": "可选：Markdown 格式任务背景/验收目标"},
+					"repo_path":   map[string]any{"type": "string", "description": "可选：要绑定的本地 Git 仓库路径（留空则绑定第一个启用项目）"},
+					"sync_feishu": map[string]any{"type": "boolean", "description": "是否同步建单卡片到飞书群（默认 true）"},
+				},
+				"required": []string{"subject"},
+			},
+		},
+		{
+			"name":        "mesh_update_issue_stage",
+			"description": "更新已关联云效工单的阶段状态（支持 待处理/处理中/已阻塞/已完成/已取消 或 todo/in_progress/blocked/done/canceled），自动写入云效评论、刷新看板卡片并同步阶段卡片到飞书群。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"stage":       map[string]any{"type": "string", "description": "目标阶段：待处理 / 处理中 / 已阻塞 / 已完成 / 已取消（或 todo / in_progress / blocked / done / canceled）"},
+					"summary":     map[string]any{"type": "string", "description": "本阶段进展摘要（会同步写入云效评论和飞书群卡片）"},
+					"workitem_id": map[string]any{"type": "string", "description": "可选：云效工作项 ID 或编号（如 UVUN-1900）；留空则自动使用当前项目已关联的工单"},
+					"repo_path":   map[string]any{"type": "string", "description": "可选：本地 Git 仓库路径"},
+					"sync_feishu": map[string]any{"type": "boolean", "description": "是否同步阶段流转卡片到飞书群（默认 true）"},
+				},
+				"required": []string{"stage"},
+			},
+		},
+		{
+			"name":        "mesh_unlink_issue",
+			"description": "取消本地监听项目与云效工单的关联，从看板移除该工单绑定。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"target": map[string]any{"type": "string", "description": "可选：工单编号（如 UVUN-1898）或本地仓库路径；留空则取消所有关联"},
+				},
+			},
+		},
 	}
 }
 
@@ -300,6 +339,53 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 			return map[string]any{"error": err.Error()}, true
 		}
 		return map[string]any{"ok": true, "response": resp}, false
+
+	case "mesh_create_issue":
+		subject, _ := args["subject"].(string)
+		if strings.TrimSpace(subject) == "" {
+			return map[string]any{"error": "subject is required"}, true
+		}
+		payload := map[string]any{
+			"subject":     subject,
+			"description": args["description"],
+			"repo_path":   args["repo_path"],
+		}
+		if v, ok := args["sync_feishu"].(bool); ok {
+			payload["sync_feishu"] = v
+		}
+		resp, err := s.postLocal(ctx, "/api/v1/issues/create", payload)
+		if err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+		return resp, false
+
+	case "mesh_update_issue_stage":
+		stage, _ := args["stage"].(string)
+		if strings.TrimSpace(stage) == "" {
+			return map[string]any{"error": "stage is required"}, true
+		}
+		payload := map[string]any{
+			"stage":       stage,
+			"summary":     args["summary"],
+			"workitem_id": args["workitem_id"],
+			"repo_path":   args["repo_path"],
+		}
+		if v, ok := args["sync_feishu"].(bool); ok {
+			payload["sync_feishu"] = v
+		}
+		resp, err := s.postLocal(ctx, "/api/v1/issues/stage", payload)
+		if err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+		return resp, false
+
+	case "mesh_unlink_issue":
+		target, _ := args["target"].(string)
+		resp, err := s.postLocal(ctx, "/api/v1/issues/unlink", map[string]any{"target": target})
+		if err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+		return resp, false
 
 	default:
 		return map[string]any{"error": "unknown tool: " + name}, true

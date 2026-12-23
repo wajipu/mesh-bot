@@ -908,9 +908,24 @@ func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, do
 								u.pill(c, card.issueType, th.Accent, th.Dark)
 							}
 						})
-						if card.issueStatus != "" {
-							ui.Text(c, card.issueStatus).FontSize(9.5).TextColor(th.TextMuted)
-						}
+						ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+							if card.issueStatus != "" {
+								ui.Text(c, card.issueStatus).FontSize(9.5).TextColor(th.TextMuted)
+							}
+							if card.issueKey != "" {
+								iKey := card.issueKey
+								closeBox := ui.Box(c).Padding(0, 5).Radius(4).Background(subtleBg).Children(func() {
+									ui.Text(c, "×").FontSize(11).Bold().TextColor(th.TextMuted)
+								})
+								if closeBox.Clicked() {
+									if err := u.ag.UnlinkIssueFromRepo(iKey); err != nil {
+										u.showToast(err.Error())
+									} else {
+										u.showToast("已取消关联 " + iKey)
+									}
+								}
+							}
+						})
 					})
 					taskTitle := card.issueTitle
 					if taskTitle == "" {

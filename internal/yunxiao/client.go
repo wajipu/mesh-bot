@@ -384,6 +384,259 @@ func ExtractIssueKey(texts ...string) string {
 	return ""
 }
 
+// CurrentUserInfo holds the authenticated Yunxiao user's identity.
+type CurrentUserInfo struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// WorkflowStatus represents a valid status node in a Yunxiao workitem workflow.
+type WorkflowStatus struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	DisplayName string `json:"displayName"`
+	NameEn      string `json:"nameEn"`
+}
+
+// CurrentUser returns the Yunxiao user bound to the local aliyun CLI token.
+func (c *Client) CurrentUser(ctx context.Context) (*CurrentUserInfo, error) {
+	out, err := c.run(ctx, "devops", "base-get-user-by-token")
+	if err != nil {
+		return nil, err
+	}
+	var u CurrentUserInfo
+	if err := json.Unmarshal(out, &u); err != nil {
+		return nil, fmt.Errorf("解析当前云效用户失败: %w", err)
+	}
+	if u.ID == "" {
+		return nil, fmt.Errorf("未获取到当前云效用户 ID")
+	}
+	return &u, nil
+}
+
+// DefaultTaskTypeID discovers the project's default "任务" (Task) workitemType ID.
+func (c *Client) DefaultTaskTypeID(ctx context.Context, orgID, spaceID string) (string, error) {
+	// Prefer inspecting an existing Task in this space so the type ID is guaranteed valid for the space's workflow.
+	if out, err := c.run(ctx, "devops", "projex-search-workitems",
+		"--organization-id", orgID, "--space-id", spaceID, "--category", "Task", "--per-page", "5"); err == nil {
+		var items []WorkItem
+		if json.Unmarshal(out, &items) == nil {
+			for _, it := range items {
+				if it.WorkitemType.ID != "" && it.WorkitemType.Name == "任务" {
+					return it.WorkitemType.ID, nil
+				}
+			}
+			for _, it := range items {
+				if it.WorkitemType.ID != "" {
+					return it.WorkitemType.ID, nil
+				}
+			}
+		}
+	}
+	// Fallback to org-level workitem types
+	out, err := c.run(ctx, "devops", "projex-list-all-workitem-types", "--organization-id", orgID)
+	if err != nil {
+		return "", err
+	}
+	var types []struct {
+		ID         string `json:"id"`
+		Name       string `json:"name"`
+		CategoryID string `json:"categoryId"`
+	}
+	if err := json.Unmarshal(out, &types); err != nil {
+		return "", err
+	}
+	for _, t := range types {
+		if t.CategoryID == "Task" {
+			return t.ID, nil
+		}
+	}
+	return "", fmt.Errorf("未找到云效 Task 工作项类型")
+}
+
+// GetWorkItem fetches a single Yunxiao Projex workitem by ID.
+func (c *Client) GetWorkItem(ctx context.Context, workitemID string) (*WorkItem, error) {
+	orgID, err := c.OrganizationID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out, err := c.run(ctx, "devops", "projex-get-workitem", "--organization-id", orgID, "--id", workitemID)
+	if err != nil {
+		return nil, err
+	}
+	var item WorkItem
+	if err := json.Unmarshal(out, &item); err != nil {
+		return nil, fmt.Errorf("解析工作项详情失败: %w", err)
+	}
+	sp := item.Space.ID
+	if sp == "" {
+		sp, _ = c.DefaultSpaceID(ctx)
+	}
+	if item.ID != "" && sp != "" {
+		item.WebURL = fmt.Sprintf("https://devops.aliyun.com/projex/project/%s/workitem/%s", sp, item.ID)
+	}
+	return &item, nil
+}
+
+// CreateBotWorkItem creates a MeshBot-dedicated Task workitem in Yunxiao Projex.
+func (c *Client) CreateBotWorkItem(ctx context.Context, subject, description string) (*WorkItem, error) {
+	subject = strings.TrimSpace(subject)
+	if subject == "" {
+		return nil, fmt.Errorf("任务标题不能为空")
+	}
+	if !strings.HasPrefix(subject, "[MeshBot]") && !strings.HasPrefix(subject, "[Bot]") {
+		subject = "[MeshBot] " + subject
+	}
+	orgID, err := c.OrganizationID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	spaceID, err := c.DefaultSpaceID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	user, err := c.CurrentUser(ctx)
+	if err != nil {
+		return nil, err
+	}
+	typeID, err := c.DefaultTaskTypeID(ctx, orgID, spaceID)
+	if err != nil {
+		return nil, err
+	}
+
+	args := []string{
+		"devops", "projex-create-workitem",
+		"--organization-id", orgID,
+		"--space-id", spaceID,
+		"--workitem-type-id", typeID,
+		"--assigned-to", user.ID,
+		"--subject", subject,
+	}
+	if strings.TrimSpace(description) != "" {
+		args = append(args, "--description", description, "--format-type", "MARKDOWN")
+	}
+	out, err := c.run(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
+	var created struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(out, &created); err != nil || created.ID == "" {
+		return nil, fmt.Errorf("创建工作项成功但未能解析 ID: %s", strings.TrimSpace(string(out)))
+	}
+	return c.GetWorkItem(ctx, created.ID)
+}
+
+// ListWorkflowStatuses returns all valid statuses for a workitem type in the default space.
+func (c *Client) ListWorkflowStatuses(ctx context.Context, workitemTypeID string) ([]WorkflowStatus, error) {
+	orgID, err := c.OrganizationID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	spaceID, err := c.DefaultSpaceID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if workitemTypeID == "" {
+		workitemTypeID, err = c.DefaultTaskTypeID(ctx, orgID, spaceID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	out, err := c.run(ctx, "devops", "projex-get-workitem-workflow",
+		"--organization-id", orgID, "--project-id", spaceID, "--id", workitemTypeID)
+	if err != nil {
+		return nil, err
+	}
+	var wf struct {
+		Statuses []WorkflowStatus `json:"statuses"`
+	}
+	if err := json.Unmarshal(out, &wf); err != nil {
+		return nil, fmt.Errorf("解析工作流状态失败: %w", err)
+	}
+	return wf.Statuses, nil
+}
+
+// UpdateWorkItemStage transitions a Yunxiao workitem to a target stage (by Chinese/English name or alias)
+// and optionally posts a progress comment.
+func (c *Client) UpdateWorkItemStage(ctx context.Context, workitemID, workitemTypeID, stage, comment string) (*WorkflowStatus, error) {
+	if strings.TrimSpace(workitemID) == "" {
+		return nil, fmt.Errorf("缺少云效工作项 ID")
+	}
+	orgID, err := c.OrganizationID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	statuses, err := c.ListWorkflowStatuses(ctx, workitemTypeID)
+	if err != nil {
+		return nil, err
+	}
+	matched := matchWorkflowStatus(statuses, stage)
+	if matched == nil {
+		var names []string
+		for _, s := range statuses {
+			names = append(names, s.DisplayName)
+		}
+		return nil, fmt.Errorf("未匹配到阶段 %q，可用状态: %s", stage, strings.Join(names, " / "))
+	}
+
+	body, _ := json.Marshal(map[string]string{"status": matched.ID})
+	if _, err := c.run(ctx, "devops", "projex-update-workitem",
+		"--organization-id", orgID,
+		"--id", workitemID,
+		"--biz-body", string(body)); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(comment) != "" {
+		_, _ = c.run(ctx, "devops", "projex-create-workitem-comment",
+			"--organization-id", orgID,
+			"--id", workitemID,
+			"--content", strings.TrimSpace(comment))
+	}
+	return matched, nil
+}
+
+func matchWorkflowStatus(statuses []WorkflowStatus, stage string) *WorkflowStatus {
+	q := strings.ToLower(strings.TrimSpace(stage))
+	aliasMap := map[string][]string{
+		"todo":        {"待处理", "to do", "待确认", "新建"},
+		"待处理":         {"待处理", "to do", "待确认"},
+		"in_progress": {"处理中", "in progress", "开发中", "技术处理中", "进行中"},
+		"reviewing":   {"处理中", "in progress", "进行中"},
+		"处理中":         {"处理中", "in progress", "进行中"},
+		"blocked":     {"已阻塞", "阻塞", "blocked"},
+		"已阻塞":         {"已阻塞", "阻塞"},
+		"done":        {"已完成", "done", "已解决", "已关闭"},
+		"已完成":         {"已完成", "done", "已解决"},
+		"canceled":    {"已取消", "canceled", "cancelled"},
+		"已取消":         {"已取消", "canceled"},
+	}
+	candidates := []string{q}
+	if extra, ok := aliasMap[q]; ok {
+		candidates = append(candidates, extra...)
+	}
+	for _, cand := range candidates {
+		cl := strings.ToLower(cand)
+		for i := range statuses {
+			s := statuses[i]
+			if strings.ToLower(s.DisplayName) == cl || strings.ToLower(s.Name) == cl || strings.ToLower(s.NameEn) == cl || s.ID == cand {
+				return &statuses[i]
+			}
+		}
+	}
+	for _, cand := range candidates {
+		cl := strings.ToLower(cand)
+		for i := range statuses {
+			s := statuses[i]
+			if strings.Contains(strings.ToLower(s.DisplayName), cl) || strings.Contains(strings.ToLower(s.NameEn), cl) {
+				return &statuses[i]
+			}
+		}
+	}
+	return nil
+}
+
 func (c *Client) resolveBin() string {
 	if custom := strings.TrimSpace(c.cfg.AliyunBin); custom != "" {
 		if st, err := os.Stat(custom); err == nil && !st.IsDir() {
