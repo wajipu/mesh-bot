@@ -184,6 +184,26 @@ func Run(ctx context.Context, ag *agent.Agent) error {
 			}
 		}()
 
+		// Auto-check updates silently on launch and every 30 minutes
+		go func() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(3 * time.Second):
+				viewModel.runUpdateCheck(false)
+			}
+			tk := time.NewTicker(30 * time.Minute)
+			defer tk.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-tk.C:
+					viewModel.runUpdateCheck(false)
+				}
+			}
+		}()
+
 		refreshUI(ag.State(), nil)
 	})
 
@@ -192,6 +212,76 @@ func Run(ctx context.Context, ag *agent.Agent) error {
 	})
 
 	return mygo.App.Run()
+}
+
+func (u *appUI) runUpdateCheck(showToast bool) {
+	u.mu.Lock()
+	if u.checkingUpd || u.applyingUpd {
+		u.mu.Unlock()
+		return
+	}
+	u.checkingUpd = true
+	u.updateErr = ""
+	fly := u.flyout
+	u.mu.Unlock()
+	if fly != nil {
+		fly.Invalidate()
+	}
+
+	res, err := updater.Check(u.ctx)
+	u.mu.Lock()
+	u.checkingUpd = false
+	if err != nil {
+		u.updateErr = err.Error()
+	} else {
+		u.updateRes = res
+	}
+	f := u.flyout
+	u.mu.Unlock()
+	if f != nil {
+		f.Invalidate()
+	}
+	if !showToast {
+		return
+	}
+	if err != nil {
+		u.showToast("检查更新失败")
+	} else if res.HasUpdate {
+		u.showToast("发现新版本 " + res.LatestCommit)
+	} else {
+		u.showToast("当前已是最新版本")
+	}
+}
+
+func (u *appUI) runApplyUpdate() {
+	u.mu.Lock()
+	if u.applyingUpd {
+		u.mu.Unlock()
+		return
+	}
+	u.applyingUpd = true
+	u.updateErr = ""
+	fly := u.flyout
+	u.mu.Unlock()
+	if fly != nil {
+		fly.Invalidate()
+	}
+
+	go func() {
+		if err := updater.ApplyAndScheduleRestart(u.ctx); err != nil {
+			u.mu.Lock()
+			u.applyingUpd = false
+			u.updateErr = err.Error()
+			f := u.flyout
+			u.mu.Unlock()
+			if f != nil {
+				f.Invalidate()
+			}
+			u.showToast("更新失败: " + err.Error())
+			return
+		}
+		mygo.App.Quit()
+	}()
 }
 
 func (u *appUI) showToast(msg string) {
@@ -300,6 +390,33 @@ func (u *appUI) render(c *ui.Context) {
 
 		ui.Divider(c)
 
+		// ── Global Update Banner (visible across ALL tabs when update is available) ──
+		u.mu.RLock()
+		gUpdRes := u.updateRes
+		gApplying := u.applyingUpd
+		gChecking := u.checkingUpd
+		u.mu.RUnlock()
+		if gUpdRes != nil && gUpdRes.HasUpdate {
+			bannerBg := th.Warning
+			bannerBg.A = 30
+			bannerBorder := th.Warning
+			bannerBorder.A = 90
+			ui.Row(c).FillWidth().Padding(8, 16).Background(bannerBg).Border(1, bannerBorder).
+				AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+				ui.Column(c).Gap(1).Grow(1).Children(func() {
+					ui.Text(c, fmt.Sprintf("发现新版本 %s", gUpdRes.LatestCommit)).FontSize(12).Bold().TextColor(th.Text)
+					ui.Text(c, gUpdRes.Summary).FontSize(10.5).TextColor(th.TextMuted)
+				})
+				btnLabel := "立即更新"
+				if gApplying {
+					btnLabel = "更新中..."
+				}
+				if ui.PrimaryButton(c, btnLabel).Clicked() && !gApplying {
+					u.runApplyUpdate()
+				}
+			})
+		}
+
 		// ── Scrollable Body ─────────────────────────────────────
 		ui.Scroll(c).Grow(1).FillWidth().Children(func() {
 			ui.Column(c).FillWidth().Padding(12, 16, 14, 16).Gap(12).Children(func() {
@@ -335,7 +452,16 @@ func (u *appUI) render(c *ui.Context) {
 			}
 			ui.Text(c, footerText).FontSize(11).TextColor(footerColor)
 
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+				updBtn := "检查更新"
+				if gChecking {
+					updBtn = "检查中..."
+				} else if gUpdRes != nil && gUpdRes.HasUpdate {
+					updBtn = "有新版"
+				}
+				if ui.Button(c, updBtn).Clicked() && !gChecking && !gApplying {
+					go u.runUpdateCheck(true)
+				}
 				if ui.Button(c, "复制地址").Clicked() {
 					addr := cfg.HubURL
 					if cfg.EmbedHub {
@@ -819,36 +945,7 @@ func (u *appUI) renderSettingsTab(c *ui.Context, th *ui.Theme, cfg config.Config
 				checkLabel = "检查中..."
 			}
 			if ui.Button(c, checkLabel).Grow(1).Clicked() && !checking && !applying {
-				u.mu.Lock()
-				u.checkingUpd = true
-				u.updateErr = ""
-				fly := u.flyout
-				u.mu.Unlock()
-				if fly != nil {
-					fly.Invalidate()
-				}
-				go func() {
-					res, err := updater.Check(u.ctx)
-					u.mu.Lock()
-					u.checkingUpd = false
-					if err != nil {
-						u.updateErr = err.Error()
-					} else {
-						u.updateRes = res
-					}
-					f := u.flyout
-					u.mu.Unlock()
-					if f != nil {
-						f.Invalidate()
-					}
-					if err != nil {
-						u.showToast("检查更新失败")
-					} else if res.HasUpdate {
-						u.showToast("发现新版本 " + res.LatestCommit)
-					} else {
-						u.showToast("当前已是最新版本")
-					}
-				}()
+				go u.runUpdateCheck(true)
 			}
 
 			if updRes != nil && updRes.HasUpdate {
@@ -857,29 +954,7 @@ func (u *appUI) renderSettingsTab(c *ui.Context, th *ui.Theme, cfg config.Config
 					updLabel = "更新编译中..."
 				}
 				if ui.PrimaryButton(c, updLabel).Grow(1).Clicked() && !applying {
-					u.mu.Lock()
-					u.applyingUpd = true
-					u.updateErr = ""
-					fly := u.flyout
-					u.mu.Unlock()
-					if fly != nil {
-						fly.Invalidate()
-					}
-					go func() {
-						if err := updater.ApplyAndScheduleRestart(u.ctx); err != nil {
-							u.mu.Lock()
-							u.applyingUpd = false
-							u.updateErr = err.Error()
-							f := u.flyout
-							u.mu.Unlock()
-							if f != nil {
-								f.Invalidate()
-							}
-							u.showToast("更新失败: " + err.Error())
-							return
-						}
-						mygo.App.Quit()
-					}()
+					u.runApplyUpdate()
 				}
 			}
 		})
