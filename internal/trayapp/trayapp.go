@@ -15,6 +15,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"mesh-bot/internal/agent"
+	"mesh-bot/internal/bootstrap"
 	"mesh-bot/internal/config"
 	"mesh-bot/internal/protocol"
 	"mesh-bot/internal/updater"
@@ -256,6 +257,10 @@ func Run(ctx context.Context, ag *agent.Agent) error {
 
 		// Auto-check updates silently on launch and every 30 minutes
 		go func() {
+			// Auto-install/update embedded Skill, MCP registration, and global rules on every launch/update
+			if res := bootstrap.SyncAgentIntegrations(); res.SkillsUpdated > 0 || res.MCPUpdated > 0 || res.RulesUpdated > 0 {
+				log.Printf("bootstrap synced: skills=%d mcp=%d rules=%d", res.SkillsUpdated, res.MCPUpdated, res.RulesUpdated)
+			}
 			// Immediately resolve local Git + Yunxiao identity and sync user's Yunxiao issues to Kanban
 			viewModel.syncIdentityAndIssues()
 			select {
@@ -2219,6 +2224,16 @@ func (u *appUI) renderSettingsTab(c *ui.Context, th *ui.Theme, cfg config.Config
 						u.showToast("飞书发送失败: " + err.Error())
 					} else {
 						u.showToast("飞书测试卡片已发送")
+					}
+				}()
+			}
+			if ui.Button(c, "同步 Skill/MCP/规则").Grow(1).Clicked() {
+				go func() {
+					res := bootstrap.SyncAgentIntegrations()
+					if len(res.Errors) > 0 {
+						u.showToast("部分同步失败: " + res.Errors[0])
+					} else {
+						u.showToast(fmt.Sprintf("已同步 Skill(%d) MCP(%d) 规则(%d)", res.SkillsUpdated, res.MCPUpdated, res.RulesUpdated))
 					}
 				}()
 			}
