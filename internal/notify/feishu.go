@@ -487,11 +487,19 @@ func resolveLarkCLIBin() string {
 		return p
 	}
 	home, _ := os.UserHomeDir()
-	for _, p := range []string{
+	candidates := []string{
 		"/opt/homebrew/bin/lark-cli",
 		"/usr/local/bin/lark-cli",
 		filepath.Join(home, ".local", "bin", "lark-cli"),
-	} {
+		filepath.Join(home, ".volta", "bin", "lark-cli"),
+		filepath.Join(home, ".npm-global", "bin", "lark-cli"),
+	}
+	if matches, err := filepath.Glob(filepath.Join(home, ".nvm", "versions", "node", "*", "bin", "lark-cli")); err == nil {
+		for i := len(matches) - 1; i >= 0; i-- {
+			candidates = append(candidates, matches[i])
+		}
+	}
+	for _, p := range candidates {
 		if st, err := os.Stat(p); err == nil && !st.IsDir() {
 			return p
 		}
@@ -528,8 +536,9 @@ func (c *FeishuClient) sendCardViaLarkCLI(ctx context.Context, chatID, title, te
 		"--content", string(cardBytes),
 	)
 	home, _ := os.UserHomeDir()
+	binDir := filepath.Dir(bin)
 	cmd.Env = append(os.Environ(),
-		"PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:"+filepath.Join(home, ".local", "bin")+":"+os.Getenv("PATH"),
+		"PATH="+binDir+":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:"+filepath.Join(home, ".local", "bin")+":"+os.Getenv("PATH"),
 	)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
