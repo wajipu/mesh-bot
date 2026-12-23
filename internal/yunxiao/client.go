@@ -337,6 +337,12 @@ func addIfGitRepo(dir string, index map[string]string) bool {
 		if _, exists := index[norm]; !exists {
 			index[norm] = dir
 		}
+		// Secondary key for moved Yunxiao repos: codeup.aliyun.com/<orgID>/<repoPath>
+		if shortKey := yunxiaoShortKey(norm); shortKey != "" {
+			if _, exists := index[shortKey]; !exists {
+				index[shortKey] = dir
+			}
+		}
 	}
 	return true
 }
@@ -347,8 +353,25 @@ func matchRepoLocalPath(repo Repository, index map[string]string) (string, bool)
 		if p, ok := index[norm]; ok {
 			return p, true
 		}
+		if shortKey := yunxiaoShortKey(norm); shortKey != "" {
+			if p, ok := index[shortKey]; ok {
+				return p, true
+			}
+		}
 	}
 	return "", false
+}
+
+func yunxiaoShortKey(norm string) string {
+	// e.g. codeup.aliyun.com/63043643cb9d006848793bd7/public/flutter/zservice -> yunxiao:63043643cb9d006848793bd7/zservice
+	if !strings.HasPrefix(norm, "codeup.aliyun.com/") {
+		return ""
+	}
+	parts := strings.Split(strings.TrimPrefix(norm, "codeup.aliyun.com/"), "/")
+	if len(parts) < 2 {
+		return ""
+	}
+	return "yunxiao:" + parts[0] + "/" + parts[len(parts)-1]
 }
 
 func normalizeURL(raw string) string {
