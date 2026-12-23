@@ -782,7 +782,25 @@ func (c *Client) UpdateWorkItemStage(ctx context.Context, workitemID, workitemTy
 		"--organization-id", orgID,
 		"--id", workitemID,
 		"--biz-body", string(body)); err != nil {
-		return nil, err
+		// Yunxiao workflow often forbids jumping directly from "待处理" -> "已阻塞"/"已完成".
+		// Automatically step through "处理中" once and retry the target stage.
+		if strings.Contains(err.Error(), "不能流转到目标状态") {
+			if mid := matchWorkflowStatus(statuses, "处理中"); mid != nil && mid.ID != matched.ID {
+				midBody, _ := json.Marshal(map[string]string{"status": mid.ID})
+				if _, midErr := c.run(ctx, "devops", "projex-update-workitem",
+					"--organization-id", orgID,
+					"--id", workitemID,
+					"--biz-body", string(midBody)); midErr == nil {
+					_, err = c.run(ctx, "devops", "projex-update-workitem",
+						"--organization-id", orgID,
+						"--id", workitemID,
+						"--biz-body", string(body))
+				}
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	if strings.TrimSpace(comment) != "" {
 		_, _ = c.run(ctx, "devops", "projex-create-workitem-comment",

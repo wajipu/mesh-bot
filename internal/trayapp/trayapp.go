@@ -683,8 +683,9 @@ func buildAgentTaskPrompt(card *taskCard) string {
 	}
 	fmt.Fprintf(&b, "\n请按以下流程执行：\n")
 	fmt.Fprintf(&b, "1. 从最新主干切出以 `feat/%s-` 开头的独立开发分支（分支名必须带 %s 以便 MeshBot 自动归档到该任务卡）；\n", card.issueKey, card.issueKey)
-	fmt.Fprintf(&b, "2. 完成开发并自测通过后提交 commit，调用 `mesh-bot` MCP 的 `mesh_review_local(wait=true)` 触发审查并自动写入工单评论；\n")
-	fmt.Fprintf(&b, "3. 若审查返回 `CHANGES_REQUESTED`，整理修复项给我；若全部 `PASS` 且无跨人冲突，调用 `mesh_create_mr` 向开发分支提 MR 后暂停等待人工合并。\n")
+	fmt.Fprintf(&b, "2. 若遇到前置分支未合流、跨人依赖阻塞或需团队拍板确认而暂停，立即调用 `mesh_update_issue_stage(workitem_id=%q, stage=\"已阻塞\", summary=\"<阻塞原因与需确认事项>\", sync_feishu=true)` 同步到云效和飞书研发群；\n", card.issueKey)
+	fmt.Fprintf(&b, "3. 完成开发并自测通过后提交 commit，调用 `mesh-bot` MCP 的 `mesh_review_local(wait=true)` 触发审查并自动写入工单评论；\n")
+	fmt.Fprintf(&b, "4. 若审查返回 `CHANGES_REQUESTED`，整理修复项给我；若全部 `PASS` 且无跨人冲突，调用 `mesh_create_mr` 向开发分支提 MR 后暂停等待人工合并。\n")
 	return b.String()
 }
 
