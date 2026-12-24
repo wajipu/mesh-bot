@@ -58,6 +58,8 @@ type Agent struct {
 	repoSessions     map[string]string         // repoPath -> last bound agent_session (e.g. agy:<id>)
 	issueNotes       map[string]string         // serialNumber -> latest stage/blocked note
 	repoIDToPath     map[string]string
+	activeAutoFix    map[string]bool           // repoPath -> single-flight lock preventing concurrent auto-fix on same repo
+	conflictSentAt   map[string]time.Time      // pairKey -> last time this peer sent a personal lark-cli conflict alert
 	mentionFixAt     map[string]time.Time      // issueKey -> last auto-fix trigger time from Feishu @mention
 	deliveredInbox   map[string]bool           // consumerKey|messageID -> already delivered to running Agent
 	larkCLIListening bool
@@ -104,6 +106,8 @@ func New(cfg *config.Config, cfgPath string) *Agent {
 		repoSessions:  make(map[string]string),
 		issueNotes:    make(map[string]string),
 		repoIDToPath:   make(map[string]string),
+		activeAutoFix:  make(map[string]bool),
+		conflictSentAt: make(map[string]time.Time),
 		mentionFixAt:   make(map[string]time.Time),
 		deliveredInbox: make(map[string]bool),
 		state: protocol.HubState{
@@ -1524,12 +1528,24 @@ func (a *Agent) TriggerAutoFix(ctx context.Context, reportID string) error {
 // runAutoFixLoop runs up to MaxFixRounds of (AI workspace-write fix -> re-inspect -> AI self-review)
 // until PASS or NEEDS_DECISION, mirroring koklam-pr-bot's closed-loop review/fix workflow.
 func (a *Agent) runAutoFixLoop(ctx context.Context, repoPath string, initial protocol.ReviewReport) {
-	a.mu.RLock()
+	cleanPath := filepath.Clean(repoPath)
+	a.mu.Lock()
+	if a.activeAutoFix[cleanPath] {
+		a.mu.Unlock()
+		a.addLog("⏭️ 仓库 %s 已有自动修复正在运行，跳过重复触发（防止并发改写冲突）", initial.RepoName)
+		return
+	}
+	a.activeAutoFix[cleanPath] = true
 	maxRounds := a.cfg.MaxFixRounds
 	runner := a.runner
 	selfID := a.cfg.PeerID
 	selfName := a.cfg.DisplayName
-	a.mu.RUnlock()
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		delete(a.activeAutoFix, cleanPath)
+		a.mu.Unlock()
+	}()
 	if maxRounds <= 0 {
 		maxRounds = 3
 	}
@@ -1809,6 +1825,28 @@ func (a *Agent) handleIncomingSnapshot(ctx context.Context, incoming protocol.Ch
 	}
 
 	a.addLog("🛡️ 护盘完成 %s ↔ %s [%s] (耗时 %.1fs): %s", incoming.DisplayName, selfName, final.Status, float64(final.DurationMs)/1000, final.Summary)
+
+	// Send cross-peer conflict via THIS developer's own personal lark-cli (so 杨建's conflict speaks as 杨建的飞书 CLI,
+	// 常钢's speaks as 常钢的飞书 CLI, never hijacking the Hub host's personal CLI).
+	if hasText || hasSem {
+		a.mu.Lock()
+		fcfg := a.cfg.Feishu
+		pairKey := final.RepoID + "|" + strings.ToLower(final.SourceName) + "|" + strings.ToLower(final.TargetName)
+		canSendPersonal := fcfg.Enabled && fcfg.NotifyConflicts && fcfg.UseLarkCLI && notify.HasLarkCLI() &&
+			time.Since(a.conflictSentAt[pairKey]) >= 30*time.Minute
+		if canSendPersonal {
+			a.conflictSentAt[pairKey] = time.Now()
+		}
+		a.mu.Unlock()
+		if canSendPersonal {
+			if fc := notify.NewFeishuClient(fcfg); fc != nil {
+				if _, err := fc.SendConflictCard(ctx, final, ""); err == nil {
+					final.FeishuNotified = true
+				}
+			}
+		}
+	}
+
 	_ = a.postJSON(ctx, a.hubURL()+"/api/v1/conflicts", final)
 
 	if hasText || hasSem {
@@ -2675,11 +2713,15 @@ func (a *Agent) handleThreadMessage(ctx context.Context, tm protocol.ThreadMessa
 	}
 	a.addLog("💬 [%s] %s: %s", tag, sender, tm.Text)
 
-	// Ignore MeshBot's own status cards / self-sent alerts to avoid notification loops,
+	// Ignore MeshBot's own status cards, conflict alerts, and ack replies to prevent self-triggering loops,
 	// while still alerting on teammate personal CLI bots (e.g. 杨建的飞书 CLI / 常钢的飞书 CLI).
-	isSelfBotCard := strings.Contains(tm.SenderName, "露娜") ||
+	isSelfBotCard := strings.TrimSpace(tm.SenderName) == "飞书 CLI" ||
+		strings.Contains(tm.SenderName, "露娜") ||
 		strings.Contains(tm.Text, "<card title=\"📡 MeshBot") ||
-		strings.Contains(tm.Text, "MeshBot 内网协同状态")
+		strings.Contains(tm.Text, "MeshBot 内网协同状态") ||
+		strings.Contains(tm.Text, "跨人代码冲突：") ||
+		strings.Contains(tm.Text, "接口/口径需拍板：") ||
+		strings.HasPrefix(strings.TrimSpace(tm.Text), "✅ 已收到（")
 
 	var notif *protocol.Notification
 	if (mentionedMe || mentionedBot) && !isSelfBotCard && time.Since(tm.CreatedAt) < 3*time.Minute {
@@ -2806,6 +2848,16 @@ func (a *Agent) TriggerFeishuAutoFix(ctx context.Context, issueKey, repoPath, cu
 				localPath = r.Path
 				repoName = r.Name
 				repoID = r.RepoID
+				if issueKey == "" && r.LinkedIssueKey != "" {
+					issueKey = strings.ToUpper(strings.TrimSpace(r.LinkedIssueKey))
+				}
+				break
+			}
+		}
+	} else if issueKey == "" {
+		for _, r := range a.cfg.Repos {
+			if r.Path == localPath && r.LinkedIssueKey != "" {
+				issueKey = strings.ToUpper(strings.TrimSpace(r.LinkedIssueKey))
 				break
 			}
 		}

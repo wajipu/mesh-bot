@@ -7,6 +7,7 @@ import (
 	"net"
 	"os/exec"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -1122,6 +1123,29 @@ func (u *appUI) renderKanbanTab(c *ui.Context, th *ui.Theme, st protocol.HubStat
 		}
 	}
 
+	// Sort 执行中 cards by urgency so conflicts & actively running bots are ALWAYS at the top (above idle tasks)
+	cardScore := func(tc *taskCard) int {
+		score := 0
+		for _, rp := range tc.replies {
+			if rp.superseded {
+				continue
+			}
+			if rp.isIssue {
+				score += 100
+			}
+			if rp.isRunning {
+				score += 50
+			}
+		}
+		if len(tc.threadMessages) > 0 {
+			score += 10
+		}
+		return score
+	}
+	sort.SliceStable(doingCards, func(i, j int) bool {
+		return cardScore(doingCards[i]) > cardScore(doingCards[j])
+	})
+
 	// Compact Global Project-Code Badge + Identity Bar above the 3 Kanban columns
 	idParts := []string{}
 	if ident.YunxiaoName != "" {
@@ -1314,34 +1338,8 @@ func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, do
 					})
 				}
 
-				// ── 3. 最近提交记录 ──
+				// ── 3. 不同 Bot 的回复记录 (冲突/审查/自动修复置顶显示，默认只展示每个 Bot 最新结论) ──
 				expanded := u.expandedTasks != nil && u.expandedTasks[card.key]
-				if len(card.commits) > 0 {
-					ui.Column(c).FillWidth().Padding(5, 7).Radius(6).Background(subtleBg).Gap(3).Children(func() {
-						ui.Text(c, fmt.Sprintf("最近提交 (%d)", len(card.commits))).FontSize(9.5).Bold().TextColor(th.TextMuted)
-						maxC := 2
-						if expanded {
-							maxC = 5
-						}
-						if len(card.commits) < maxC {
-							maxC = len(card.commits)
-						}
-						for _, cm := range card.commits[:maxC] {
-							commit := cm
-							ui.Column(c).FillWidth().Gap(1).Children(func() {
-								ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-									ui.Text(c, fmt.Sprintf("• %s %s", commit.ShortSHA, truncateHead(commit.Author, 8))).FontSize(9.5).Bold().TextColor(th.Text)
-									if commit.Timestamp != "" {
-										ui.Text(c, commit.Timestamp).FontSize(8.5).TextColor(th.TextMuted)
-									}
-								})
-								ui.Text(c, "  "+truncateHead(commit.Message, 26)).FontSize(9.5).TextColor(th.TextMuted)
-							})
-						}
-					})
-				}
-
-				// ── 4. 不同 Bot 的回复记录 (默认只展示每个 Bot 最新结论，可展开历史) ──
 				if len(card.replies) > 0 {
 					var visibleReplies []botReply
 					histCount := 0
@@ -1357,11 +1355,11 @@ func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, do
 					}
 					ui.Column(c).FillWidth().Gap(4).Children(func() {
 						ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-							ui.Text(c, fmt.Sprintf("Bot 回复 (%d)", len(card.replies))).FontSize(9.5).Bold().TextColor(th.TextMuted)
-							if histCount > 0 || len(card.commits) > 2 {
+							ui.Text(c, fmt.Sprintf("Bot 状态 (%d)", len(card.replies))).FontSize(9.5).Bold().TextColor(th.TextMuted)
+							if histCount > 0 || len(card.commits) > 0 {
 								togTxt := fmt.Sprintf("展开历史 (+%d)", histCount)
 								if histCount == 0 {
-									togTxt = "展开提交"
+									togTxt = fmt.Sprintf("提交 (%d)", len(card.commits))
 								}
 								if expanded {
 									togTxt = "收起"
@@ -1445,6 +1443,32 @@ func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, do
 					})
 				} else {
 					ui.Text(c, "等待首次提交或点击「重检」生成 Bot 回复").FontSize(9.5).TextColor(th.TextMuted)
+				}
+
+				// ── 4. 最近提交记录（有 Bot 状态时默认折叠，点「提交 (N)」展开查看） ──
+				if len(card.commits) > 0 && (len(card.replies) == 0 || expanded) {
+					ui.Column(c).FillWidth().Padding(5, 7).Radius(6).Background(subtleBg).Gap(3).Children(func() {
+						ui.Text(c, fmt.Sprintf("最近提交 (%d)", len(card.commits))).FontSize(9.5).Bold().TextColor(th.TextMuted)
+						maxC := 2
+						if expanded {
+							maxC = 5
+						}
+						if len(card.commits) < maxC {
+							maxC = len(card.commits)
+						}
+						for _, cm := range card.commits[:maxC] {
+							commit := cm
+							ui.Column(c).FillWidth().Gap(1).Children(func() {
+								ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+									ui.Text(c, fmt.Sprintf("• %s %s", commit.ShortSHA, truncateHead(commit.Author, 8))).FontSize(9.5).Bold().TextColor(th.Text)
+									if commit.Timestamp != "" {
+										ui.Text(c, commit.Timestamp).FontSize(8.5).TextColor(th.TextMuted)
+									}
+								})
+								ui.Text(c, "  "+truncateHead(commit.Message, 26)).FontSize(9.5).TextColor(th.TextMuted)
+							})
+						}
+					})
 				}
 				// ── 5. 飞书话题实时跟进（含一键发给 Agent / 自动修复） ──
 				if len(card.threadMessages) > 0 {

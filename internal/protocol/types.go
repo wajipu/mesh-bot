@@ -152,6 +152,7 @@ type ConflictReport struct {
 	SemanticConflicts []Finding      `json:"semantic_conflicts,omitempty"`
 	FixPrompt         string         `json:"fix_prompt,omitempty"`
 	Provider          string         `json:"provider,omitempty"`
+	FeishuNotified    bool           `json:"feishu_notified,omitempty"`
 	DurationMs        int64          `json:"duration_ms"`
 	CreatedAt         time.Time      `json:"created_at"`
 }

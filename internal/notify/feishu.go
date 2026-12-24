@@ -65,6 +65,11 @@ func HasLarkCLI() bool {
 	return resolveLarkCLIBin() != ""
 }
 
+// IsPersonalLarkCLIMode reports whether this FeishuClient would send via the host's personal lark-cli.
+func (c *FeishuClient) IsPersonalLarkCLIMode() bool {
+	return c != nil && c.cfg.UseLarkCLI && resolveLarkCLIBin() != ""
+}
+
 // DefaultFeishuConfig returns default Feishu routing settings.
 func DefaultFeishuConfig() FeishuConfig {
 	return FeishuConfig{

@@ -687,9 +687,11 @@ func (h *Hub) handlePublishConflict(w http.ResponseWriter, r *http.Request) {
 	pairKey := canonicalConflictPairKey(rep)
 	existingThread := h.conflictThreads[pairKey]
 	shouldNotify := false
-	// Drop legacy pre-v0.1.19 same-branch massive false-positive floods from outdated clients
+	// Drop legacy pre-v0.1.19 same-branch massive false-positive floods from outdated clients.
+	// Also skip Hub-side send if the detecting peer already sent via their own personal lark-cli (FeishuNotified),
+	// OR if Hub's FeishuClient is in personal lark-cli mode (never hijack the Hub host's personal CLI for other peers' conflicts!).
 	isLegacySameBranchFlood := rep.SourceBranch != "" && rep.SourceBranch == rep.TargetBranch && len(rep.TextConflicts) > 20
-	if !isLegacySameBranchFlood && fc != nil && fc.ShouldNotifyConflict(rep) && !h.notifiedIDs[rep.ReportID] {
+	if !rep.FeishuNotified && !isLegacySameBranchFlood && fc != nil && !fc.IsPersonalLarkCLIMode() && fc.ShouldNotifyConflict(rep) && !h.notifiedIDs[rep.ReportID] {
 		lastSent := h.conflictLastSent[pairKey]
 		// Strict anti-spam: at most 1 Feishu alert per (repo, peer pair) every 30 minutes,
 		// and subsequent alerts ALWAYS reply inside the existing topic thread (never spam new topics).
