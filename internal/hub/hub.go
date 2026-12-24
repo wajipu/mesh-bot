@@ -185,6 +185,7 @@ func (h *Hub) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/conflicts", h.handlePublishConflict)
 	mux.HandleFunc("/api/v1/check-all", h.handleCheckAll)
 	mux.HandleFunc("/api/v1/team-settings", h.handleTeamSettings)
+	mux.HandleFunc("/api/v1/threads", h.handlePublishThread)
 	return mux
 }
 
@@ -238,6 +239,14 @@ func canonicalConflictPairKey(rep protocol.ConflictReport) string {
 // and broadcasts it to all connected peers.
 func (h *Hub) RecordThreadMessage(tm protocol.ThreadMessage) {
 	h.mu.Lock()
+	if tm.MessageID != "" {
+		for _, existing := range h.threadMessages {
+			if existing.MessageID == tm.MessageID {
+				h.mu.Unlock()
+				return
+			}
+		}
+	}
 	if tm.IssueKey == "" && tm.RootID != "" {
 		for issueKey, rootID := range h.teamSettings.IssueThreads {
 			if rootID == tm.RootID {
@@ -299,6 +308,16 @@ func (h *Hub) SetTeamSettings(ts protocol.TeamSettings) {
 	}
 	if ts.MinVersion != "" {
 		h.teamSettings.MinVersion = ts.MinVersion
+	}
+	if len(ts.StageChatMap) > 0 {
+		if h.teamSettings.StageChatMap == nil {
+			h.teamSettings.StageChatMap = make(map[string]string)
+		}
+		for k, v := range ts.StageChatMap {
+			if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+				h.teamSettings.StageChatMap[strings.TrimSpace(k)] = strings.TrimSpace(v)
+			}
+		}
 	}
 	if len(ts.IssueThreads) > 0 {
 		if h.teamSettings.IssueThreads == nil {
@@ -713,6 +732,20 @@ func (h *Hub) handleCheckAll(w http.ResponseWriter, r *http.Request) {
 	}
 	notified := h.BroadcastAllSnapshots()
 	writeJSON(w, http.StatusOK, map[string]any{"notified_peers": notified})
+}
+
+func (h *Hub) handlePublishThread(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var tm protocol.ThreadMessage
+	if err := json.NewDecoder(r.Body).Decode(&tm); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	h.RecordThreadMessage(tm)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (h *Hub) broadcast(evt protocol.HubEvent, excludePeerID string) int {

@@ -61,6 +61,8 @@ type appUI struct {
 	identity         agent.UserIdentity
 	stageFilterDraft  string
 	stageFilterInit   bool
+	stageChatDraft    string
+	stageChatInit     bool
 	lastSyncedStage   string
 	forceUpdTriggered bool
 	expandedTasks     map[string]bool
@@ -1435,10 +1437,32 @@ func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, do
 				} else {
 					ui.Text(c, "等待首次提交或点击「重检」生成 Bot 回复").FontSize(9.5).TextColor(th.TextMuted)
 				}
-				// ── 5. 飞书话题实时跟进 ──
+				// ── 5. 飞书话题实时跟进（含一键发给 Agent / 自动修复） ──
 				if len(card.threadMessages) > 0 {
-					ui.Column(c).FillWidth().Padding(5, 7).Radius(6).Background(subtleBg).Gap(3).Children(func() {
-						ui.Text(c, fmt.Sprintf("💬 飞书话题跟进 (%d)", len(card.threadMessages))).FontSize(9.5).Bold().TextColor(th.Accent)
+					ui.Column(c).FillWidth().Padding(5, 7).Radius(6).Background(subtleBg).Gap(4).Children(func() {
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+							ui.Text(c, fmt.Sprintf("💬 飞书新反馈 (%d)", len(card.threadMessages))).FontSize(9.5).Bold().TextColor(th.Accent)
+							ui.Row(c).Gap(4).Children(func() {
+								iKey := card.issueKey
+								iTitle := card.issueTitle
+								iBranch := card.branch
+								tMsgs := card.threadMessages
+								if ui.Button(c, "发给Agent").Clicked() {
+									prompt := u.ag.BuildFeishuAgentPrompt(iKey, iTitle, iBranch, tMsgs)
+									mygo.Clipboard.WriteText(prompt)
+									u.showToast("已复制飞书反馈上下文，可直接粘贴给 Agent")
+								}
+								if ui.Button(c, "自动修复").Clicked() {
+									go func() {
+										if err := u.ag.TriggerFeishuAutoFix(u.ctx, iKey, "", ""); err != nil {
+											u.showToast("启动自动修复失败: " + err.Error())
+										} else {
+											u.showToast("已按飞书反馈启动 Agent 自动排查修复")
+										}
+									}()
+								}
+							})
+						})
 						maxT := 2
 						if expanded {
 							maxT = 6
@@ -1447,7 +1471,15 @@ func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, do
 							maxT = len(card.threadMessages)
 						}
 						for _, tm := range card.threadMessages[:maxT] {
-							ui.Text(c, "• "+truncateHead(tm.Text, 40)).FontSize(9.5).TextColor(th.Text)
+							who := tm.SenderName
+							if who == "" {
+								who = "群成员"
+							}
+							prefix := "• " + who + ": "
+							if len(tm.Mentions) > 0 {
+								prefix = "🔔 " + who + ": "
+							}
+							ui.Text(c, prefix+truncateHead(tm.Text, 38)).FontSize(9.5).TextColor(th.Text)
 						}
 					})
 				}
@@ -2269,29 +2301,55 @@ func (u *appUI) renderSettingsTab(c *ui.Context, th *ui.Theme, cfg config.Config
 		u.stageFilterDraft = u.ag.StageFilter()
 		u.stageFilterInit = true
 	}
+	if !u.stageChatInit {
+		u.stageChatDraft = u.ag.StageFeishuChat(u.stageFilterDraft)
+		u.stageChatInit = true
+	}
 	saveStageCode := func() {
 		u.ag.SetStageFilter(u.stageFilterDraft)
 		u.stageFilterDraft = u.ag.StageFilter()
+		u.stageChatDraft = u.ag.StageFeishuChat(u.stageFilterDraft)
 		u.mu.Lock()
 		u.yxIssues = nil
 		u.mu.Unlock()
 		go u.syncIdentityAndIssues()
 		u.showToast("已保存全局项目编号「" + u.stageFilterDraft + "」并刷新看板与工单")
 	}
+	saveStageChat := func() {
+		u.ag.SetStageFeishuChat(u.stageFilterDraft, u.stageChatDraft)
+		u.stageChatDraft = u.ag.StageFeishuChat(u.stageFilterDraft)
+		u.showToast("已将项目「" + u.stageFilterDraft + "」绑定到飞书群并同步团队")
+	}
 
-	u.sectionHeader(c, th, "全局项目编号（看板隔离过滤）", "", nil)
+	u.sectionHeader(c, th, "全局项目编号 & 绑定飞书群", "", nil)
 	ui.Column(c).FillWidth().Padding(10, 12).Radius(10).Background(cardBg).Border(1, cardBorder).Gap(6).Children(func() {
-		ui.Text(c, "看板只展示包含此编号的云效工单与任务卡，MCP 建单也会自动带上此前缀，避免混入其他项目/旧迭代工单。").
+		ui.Text(c, "看板只展示包含此编号的云效工单与任务卡，并自动通过个人 lark-cli 监听该编号对应的飞书研发群。").
 			FontSize(11).TextColor(th.TextMuted)
 		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-			inp := ui.TextInput(c, &u.stageFilterDraft).Placeholder("如 [MeshBot] / M7 / SPRINT-12").Grow(1)
+			inp := ui.TextInput(c, &u.stageFilterDraft).Placeholder("项目编号，如 [汇付] / [MeshBot]").Grow(1)
 			if inp.Submitted() {
 				saveStageCode()
 			}
-			if ui.PrimaryButton(c, "保存并同步").Clicked() {
+			if ui.PrimaryButton(c, "保存编号").Clicked() {
 				saveStageCode()
 			}
 		})
+		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+			inpChat := ui.TextInput(c, &u.stageChatDraft).Placeholder("该编号关联的飞书群 ID (oc_xxx)").Grow(1)
+			if inpChat.Submitted() {
+				saveStageChat()
+			}
+			if ui.Button(c, "绑定飞书群").Clicked() {
+				saveStageChat()
+			}
+		})
+		listenText := "⚪ 未检测到本机 lark-cli（安装登录后可免建 Bot 实时监听本群）"
+		listenColor := th.TextMuted
+		if u.ag.LarkCLIListening() {
+			listenText = "🟢 个人 lark-cli 实时监听中（收到 @你/@机器人 自动同步到任务卡）"
+			listenColor = th.Success
+		}
+		ui.Text(c, listenText).FontSize(10.5).TextColor(listenColor)
 	})
 
 	u.sectionHeader(c, th, "处理策略", "", nil)
@@ -2316,8 +2374,12 @@ func (u *appUI) renderSettingsTab(c *ui.Context, th *ui.Theme, cfg config.Config
 			u.ag.UpdatePolicy(func(c *config.Config) { c.EnableWIPWatch = !c.EnableWIPWatch })
 		})
 		ui.Divider(c)
-		u.switchRow(c, th, "飞书群推送多人协调", "仅推送跨人冲突与需拍板事项", cfg.Feishu.Enabled, func() {
+		u.switchRow(c, th, "飞书群推送多人协调", "优先走个人 lark-cli，仅推送跨人冲突与需拍板事项", cfg.Feishu.Enabled, func() {
 			u.ag.UpdatePolicy(func(c *config.Config) { c.Feishu.Enabled = !c.Feishu.Enabled })
+		})
+		ui.Divider(c)
+		u.switchRow(c, th, "飞书 @我/@机器人 自动触发修复", "收到群反馈时自动唤醒对应 Agent 排查并修复", cfg.Feishu.AutoFixOnMention, func() {
+			u.ag.UpdatePolicy(func(c *config.Config) { c.Feishu.AutoFixOnMention = !c.Feishu.AutoFixOnMention })
 		})
 	})
 

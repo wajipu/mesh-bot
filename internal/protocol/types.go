@@ -175,11 +175,13 @@ const (
 // linked to a Yunxiao task card and carrying resolved @mentions.
 type ThreadMessage struct {
 	MessageID  string    `json:"message_id"`
+	ChatID     string    `json:"chat_id,omitempty"`
 	RootID     string    `json:"root_id,omitempty"`
 	ParentID   string    `json:"parent_id,omitempty"`
 	IssueKey   string    `json:"issue_key,omitempty"`
 	SenderID   string    `json:"sender_id,omitempty"`
 	SenderName string    `json:"sender_name,omitempty"`
+	SenderType string    `json:"sender_type,omitempty"`
 	Mentions   []string  `json:"mentions,omitempty"`
 	Text       string    `json:"text"`
 	CreatedAt  time.Time `json:"created_at"`
@@ -190,8 +192,9 @@ type ThreadMessage struct {
 type TeamSettings struct {
 	StageFilter  string            `json:"stage_filter,omitempty"`
 	FeishuChatID string            `json:"feishu_chat_id,omitempty"`
-	MinVersion   string            `json:"min_version,omitempty"`   // Hub-enforced minimum version; older Release clients auto-update immediately
-	IssueThreads map[string]string `json:"issue_threads,omitempty"` // serialNumber (e.g. UVUN-1901) -> Feishu root message_id (om_xxx)
+	StageChatMap map[string]string `json:"stage_chat_map,omitempty"` // project stage code (e.g. "[汇付]") -> Feishu group chat_id
+	MinVersion   string            `json:"min_version,omitempty"`    // Hub-enforced minimum version; older Release clients auto-update immediately
+	IssueThreads map[string]string `json:"issue_threads,omitempty"`  // serialNumber (e.g. UVUN-1901) -> Feishu root message_id (om_xxx)
 }
 
 // HubEvent is the envelope streamed over SSE.

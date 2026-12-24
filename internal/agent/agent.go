@@ -15,6 +15,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -53,11 +55,13 @@ type Agent struct {
 	pendingFP     map[string]string
 	pendingSince  map[string]time.Time
 	activeReviews map[string]inFlightReview // repoID -> currently running self-review
-	repoSessions  map[string]string         // repoPath -> last bound agent_session (e.g. agy:<id>)
-	issueNotes    map[string]string         // serialNumber -> latest stage/blocked note
-	repoIDToPath  map[string]string
-	onUpdate      UpdateHandler
-	cancel        context.CancelFunc
+	repoSessions     map[string]string         // repoPath -> last bound agent_session (e.g. agy:<id>)
+	issueNotes       map[string]string         // serialNumber -> latest stage/blocked note
+	repoIDToPath     map[string]string
+	mentionFixAt     map[string]time.Time      // issueKey -> last auto-fix trigger time from Feishu @mention
+	larkCLIListening bool
+	onUpdate         UpdateHandler
+	cancel           context.CancelFunc
 }
 
 type inFlightReview struct {
@@ -99,6 +103,7 @@ func New(cfg *config.Config, cfgPath string) *Agent {
 		repoSessions:  make(map[string]string),
 		issueNotes:    make(map[string]string),
 		repoIDToPath:  make(map[string]string),
+		mentionFixAt:  make(map[string]time.Time),
 		state: protocol.HubState{
 			HubURL:    cfg.HubURL,
 			Connected: false,
@@ -252,7 +257,8 @@ func (a *Agent) Start(parentCtx context.Context) error {
 		h := hub.New()
 		h.SetTeamSettings(protocol.TeamSettings{
 			StageFilter:  a.StageFilter(),
-			FeishuChatID: strings.TrimSpace(cfg.Feishu.ChatID),
+			FeishuChatID: cfg.Feishu.ChatIDForStage(a.StageFilter()),
+			StageChatMap: cfg.Feishu.StageChatMap,
 			MinVersion:   updater.Version,
 		})
 		if fc := notify.NewFeishuClient(cfg.Feishu); fc != nil {
@@ -284,6 +290,9 @@ func (a *Agent) Start(parentCtx context.Context) error {
 	a.refreshRepoIndex(ctx)
 	go a.sseLoop(ctx)
 	go a.watchLoop(ctx)
+	if notify.HasLarkCLI() {
+		go a.larkCLIListenerLoop(ctx)
+	}
 	return nil
 }
 
@@ -374,6 +383,65 @@ func (a *Agent) StageFilter() string {
 	return f
 }
 
+// StageFeishuChat returns the Feishu group chat_id mapped to the given (or active) project stage code.
+func (a *Agent) StageFeishuChat(stage string) string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if strings.TrimSpace(stage) == "" {
+		stage = a.cfg.Yunxiao.StageFilter
+	}
+	return a.cfg.Feishu.ChatIDForStage(stage)
+}
+
+// SetStageFeishuChat binds a Feishu group chat_id to a project stage code (e.g. "[汇付]" -> "oc_xxx"),
+// enables personal lark-cli mode, persists locally, and broadcasts to the LAN Hub.
+func (a *Agent) SetStageFeishuChat(stage, chatID string) {
+	stage = strings.TrimSpace(stage)
+	chatID = strings.TrimSpace(chatID)
+	if stage == "" {
+		stage = a.StageFilter()
+	}
+	a.mu.Lock()
+	if a.cfg.Feishu.StageChatMap == nil {
+		a.cfg.Feishu.StageChatMap = make(map[string]string)
+	}
+	if chatID != "" {
+		a.cfg.Feishu.StageChatMap[stage] = chatID
+		a.cfg.Feishu.ChatID = chatID
+		a.cfg.Feishu.Enabled = true
+		a.cfg.Feishu.UseLarkCLI = true
+	} else {
+		delete(a.cfg.Feishu.StageChatMap, stage)
+	}
+	cfgCopy := *a.cfg
+	stageMapCopy := make(map[string]string, len(a.cfg.Feishu.StageChatMap))
+	for k, v := range a.cfg.Feishu.StageChatMap {
+		stageMapCopy[k] = v
+	}
+	cfgPath := a.cfgPath
+	a.mu.Unlock()
+
+	if cfgPath != "" {
+		_ = config.Save(cfgPath, &cfgCopy)
+	}
+	a.addLog("💬 项目编号「%s」已绑定飞书群: %s", stage, chatID)
+	go func() {
+		_ = a.postJSON(context.Background(), a.hubURL()+"/api/v1/team-settings", protocol.TeamSettings{
+			StageFilter:  stage,
+			FeishuChatID: chatID,
+			StageChatMap: stageMapCopy,
+		})
+	}()
+	a.notifyUI(nil)
+}
+
+// LarkCLIListening reports whether the developer's personal lark-cli event listener is active.
+func (a *Agent) LarkCLIListening() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.larkCLIListening
+}
+
 // SetStageFilter persists a new stage code/prefix for filtering Kanban Yunxiao issues.
 func (a *Agent) SetStageFilter(filter string) {
 	filter = strings.TrimSpace(filter)
@@ -385,6 +453,13 @@ func (a *Agent) SetStageFilter(filter string) {
 	if a.yx != nil {
 		a.yx.SetStageFilter(filter)
 	}
+	if mapped := a.cfg.Feishu.ChatIDForStage(filter); mapped != "" {
+		a.cfg.Feishu.ChatID = mapped
+	}
+	stageMapCopy := make(map[string]string, len(a.cfg.Feishu.StageChatMap))
+	for k, v := range a.cfg.Feishu.StageChatMap {
+		stageMapCopy[k] = v
+	}
 	cfgCopy := *a.cfg
 	cfgPath := a.cfgPath
 	a.mu.Unlock()
@@ -392,19 +467,20 @@ func (a *Agent) SetStageFilter(filter string) {
 		_ = config.Save(cfgPath, &cfgCopy)
 	}
 	a.addLog("🏷️ 当前阶段专属过滤编号已设为: %s", filter)
-	// Broadcast to Hub so all connected colleagues sync to the same project stage code
-	go func(f, chatID string) {
+	// Broadcast to Hub so all connected colleagues sync to the same project stage code & Feishu group
+	go func(f, chatID string, sm map[string]string) {
 		_ = a.postJSON(context.Background(), a.hubURL()+"/api/v1/team-settings", protocol.TeamSettings{
 			StageFilter:  f,
 			FeishuChatID: strings.TrimSpace(chatID),
+			StageChatMap: sm,
 		})
-	}(filter, cfgCopy.Feishu.ChatID)
+	}(filter, cfgCopy.Feishu.ChatIDForStage(filter), stageMapCopy)
 	a.notifyUI(nil)
 }
 
 // applyTeamSettings adopts shared non-secret team settings broadcast by the Hub
 // (active project stage_filter and Feishu group chat_id) so newly connected colleagues
-// immediately see the team's Kanban tasks and can send via their own lark-cli agent.
+// immediately see the team's Kanban tasks and can send/listen via their own lark-cli agent.
 func (a *Agent) applyTeamSettings(ts *protocol.TeamSettings) {
 	if ts == nil {
 		return
@@ -418,8 +494,24 @@ func (a *Agent) applyTeamSettings(ts *protocol.TeamSettings) {
 		}
 		changed = true
 	}
-	if cid := strings.TrimSpace(ts.FeishuChatID); cid != "" && strings.TrimSpace(a.cfg.Feishu.ChatID) == "" {
-		a.cfg.Feishu.ChatID = cid
+	if len(ts.StageChatMap) > 0 {
+		if a.cfg.Feishu.StageChatMap == nil {
+			a.cfg.Feishu.StageChatMap = make(map[string]string)
+		}
+		for k, v := range ts.StageChatMap {
+			k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+			if k != "" && v != "" && a.cfg.Feishu.StageChatMap[k] != v {
+				a.cfg.Feishu.StageChatMap[k] = v
+				changed = true
+			}
+		}
+	}
+	effectiveChat := a.cfg.Feishu.ChatIDForStage(a.cfg.Yunxiao.StageFilter)
+	if effectiveChat == "" {
+		effectiveChat = strings.TrimSpace(ts.FeishuChatID)
+	}
+	if effectiveChat != "" && strings.TrimSpace(a.cfg.Feishu.ChatID) != effectiveChat {
+		a.cfg.Feishu.ChatID = effectiveChat
 		a.cfg.Feishu.Enabled = true
 		a.cfg.Feishu.UseLarkCLI = true
 		changed = true
@@ -432,7 +524,7 @@ func (a *Agent) applyTeamSettings(ts *protocol.TeamSettings) {
 		if cfgPath != "" {
 			_ = config.Save(cfgPath, &cfgCopy)
 		}
-		a.addLog("📡 已从内网 Hub 自动同步团队配置 (项目编号=%s)", cfgCopy.Yunxiao.StageFilter)
+		a.addLog("📡 已从内网 Hub 自动同步团队配置 (项目编号=%s, 飞书群=%s)", cfgCopy.Yunxiao.StageFilter, cfgCopy.Feishu.ChatID)
 	}
 }
 
@@ -1930,48 +2022,7 @@ func (a *Agent) handleHubEvent(ctx context.Context, evtType protocol.HubEventTyp
 		if err := json.Unmarshal(payload, &tm); err != nil {
 			return
 		}
-		a.mu.Lock()
-		a.state.ThreadMessages = append([]protocol.ThreadMessage{tm}, a.state.ThreadMessages...)
-		if len(a.state.ThreadMessages) > 200 {
-			a.state.ThreadMessages = a.state.ThreadMessages[:200]
-		}
-		selfDisplay := strings.ToLower(strings.TrimSpace(a.cfg.DisplayName))
-		a.mu.Unlock()
-
-		// Check if any @mention targets this user (matching DisplayName or Yunxiao name)
-		id := a.ResolveIdentity(ctx)
-		mentionedMe := false
-		for _, m := range tm.Mentions {
-			ml := strings.ToLower(strings.TrimSpace(m))
-			if ml == "" {
-				continue
-			}
-			if (selfDisplay != "" && (strings.Contains(ml, selfDisplay) || strings.Contains(selfDisplay, ml))) ||
-				(id.YunxiaoName != "" && (strings.Contains(m, id.YunxiaoName) || strings.Contains(id.YunxiaoName, m))) ||
-				(id.GitName != "" && (strings.Contains(ml, strings.ToLower(id.GitName)) || strings.Contains(strings.ToLower(id.GitName), ml))) {
-				mentionedMe = true
-				break
-			}
-		}
-
-		tag := tm.IssueKey
-		if tag == "" {
-			tag = "飞书群"
-		}
-		a.addLog("💬 [%s] 飞书话题动态: %s", tag, tm.Text)
-
-		var notif *protocol.Notification
-		if mentionedMe {
-			notif = &protocol.Notification{
-				ID:        newID("notif"),
-				Level:     "warning",
-				Title:     fmt.Sprintf("💬 飞书话题 @你 [%s]", tag),
-				Subtitle:  "MeshBot 群话题监听",
-				Body:      tm.Text,
-				CreatedAt: time.Now().UTC(),
-			}
-		}
-		a.notifyUI(notif)
+		a.handleThreadMessage(ctx, tm, false)
 
 	case protocol.EventPeerUpdate:
 		var peers []protocol.PeerInfo
@@ -2447,4 +2498,325 @@ func newID(prefix string) string {
 	b := make([]byte, 4)
 	_, _ = rand.Read(b)
 	return prefix + "-" + hex.EncodeToString(b)
+}
+
+var agentIssueKeyRe = regexp.MustCompile(`\b([A-Z]{2,10}-\d+)\b`)
+
+// larkCLIListenerLoop runs the developer's own personal `lark-cli event consume im.message.receive_v1`
+// in the background so each developer listens to their project's bound Feishu group using their own CLI
+// without needing a shared Enterprise App Bot.
+func (a *Agent) larkCLIListenerLoop(ctx context.Context) {
+	backoff := 3 * time.Second
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		allowedChats := func() map[string]bool {
+			a.mu.RLock()
+			defer a.mu.RUnlock()
+			out := make(map[string]bool)
+			if cid := strings.TrimSpace(a.cfg.Feishu.ChatIDForStage(a.cfg.Yunxiao.StageFilter)); cid != "" {
+				out[cid] = true
+			}
+			for _, cid := range a.cfg.Feishu.StageChatMap {
+				if cid = strings.TrimSpace(cid); cid != "" {
+					out[cid] = true
+				}
+			}
+			if cid := strings.TrimSpace(a.cfg.Feishu.ChatID); cid != "" {
+				out[cid] = true
+			}
+			return out
+		}
+
+		a.mu.Lock()
+		a.larkCLIListening = true
+		a.mu.Unlock()
+		a.notifyUI(nil)
+
+		err := notify.StartLarkCLIListener(
+			ctx,
+			allowedChats,
+			func(tm protocol.ThreadMessage) {
+				a.handleThreadMessage(ctx, tm, true)
+			},
+			func(msg string) {
+				a.addLog("%s", msg)
+			},
+		)
+
+		a.mu.Lock()
+		a.larkCLIListening = false
+		a.mu.Unlock()
+		a.notifyUI(nil)
+
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			a.addLog("⚠️ 个人 lark-cli 飞书监听退出 (%v)，%ds 后重试", err, int(backoff.Seconds()))
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		if backoff < 60*time.Second {
+			backoff *= 2
+		}
+	}
+}
+
+// handleThreadMessage processes an incoming Feishu group message from either the personal lark-cli
+// event stream or Hub SSE, links it to its Yunxiao task, alerts when @mentioned, and optionally
+// auto-triggers the bound coding Agent to inspect & fix the reported issue.
+func (a *Agent) handleThreadMessage(ctx context.Context, tm protocol.ThreadMessage, fromLocalLarkCLI bool) {
+	a.mu.Lock()
+	// Deduplicate by MessageID
+	if tm.MessageID != "" {
+		for _, prev := range a.state.ThreadMessages {
+			if prev.MessageID == tm.MessageID {
+				a.mu.Unlock()
+				return
+			}
+		}
+	}
+	// Resolve IssueKey via TeamSettings.IssueThreads, existing thread messages, or regex
+	if tm.IssueKey == "" && tm.RootID != "" && a.state.TeamSettings != nil {
+		for ik, rid := range a.state.TeamSettings.IssueThreads {
+			if rid == tm.RootID {
+				tm.IssueKey = ik
+				break
+			}
+		}
+	}
+	if tm.IssueKey == "" && (tm.RootID != "" || tm.ParentID != "") {
+		for _, prev := range a.state.ThreadMessages {
+			if prev.IssueKey == "" {
+				continue
+			}
+			if (tm.RootID != "" && (prev.MessageID == tm.RootID || prev.RootID == tm.RootID)) ||
+				(tm.ParentID != "" && prev.MessageID == tm.ParentID) {
+				tm.IssueKey = prev.IssueKey
+				break
+			}
+		}
+	}
+	if tm.IssueKey == "" {
+		if m := agentIssueKeyRe.FindStringSubmatch(strings.ToUpper(tm.Text)); len(m) == 2 {
+			tm.IssueKey = m[1]
+		}
+	}
+	if tm.CreatedAt.IsZero() {
+		tm.CreatedAt = time.Now().UTC()
+	}
+
+	a.state.ThreadMessages = append([]protocol.ThreadMessage{tm}, a.state.ThreadMessages...)
+	if len(a.state.ThreadMessages) > 200 {
+		a.state.ThreadMessages = a.state.ThreadMessages[:200]
+	}
+	selfDisplay := strings.ToLower(strings.TrimSpace(a.cfg.DisplayName))
+	autoFixOnMention := a.cfg.Feishu.AutoFixOnMention
+	a.mu.Unlock()
+
+	// Forward locally captured lark-cli messages to the Hub so teammates stay in sync without a shared Bot
+	if fromLocalLarkCLI {
+		go func(m protocol.ThreadMessage) {
+			_ = a.postJSON(context.Background(), a.hubURL()+"/api/v1/threads", m)
+		}(tm)
+	}
+
+	// Check if any @mention targets this user or their bot
+	id := a.ResolveIdentity(ctx)
+	mentionedMe := false
+	mentionedBot := false
+	for _, m := range tm.Mentions {
+		ml := strings.ToLower(strings.TrimSpace(m))
+		if ml == "" {
+			continue
+		}
+		if (selfDisplay != "" && (strings.Contains(ml, selfDisplay) || strings.Contains(selfDisplay, ml))) ||
+			(id.YunxiaoName != "" && (strings.Contains(m, id.YunxiaoName) || strings.Contains(id.YunxiaoName, m))) ||
+			(id.GitName != "" && (strings.Contains(ml, strings.ToLower(id.GitName)) || strings.Contains(strings.ToLower(id.GitName), ml))) {
+			mentionedMe = true
+		}
+		if strings.Contains(m, "露娜") || strings.Contains(ml, "meshbot") || strings.Contains(ml, "bot") || strings.Contains(ml, "luna") {
+			mentionedBot = true
+		}
+	}
+	// Personal lark-cli bots only receive group messages when @mentioned (or subscribed to all group msgs),
+	// so any @mention in a personal lark-cli event is worth highlighting.
+	if fromLocalLarkCLI && len(tm.Mentions) > 0 && !mentionedMe && !mentionedBot {
+		mentionedBot = true
+	}
+
+	tag := tm.IssueKey
+	if tag == "" {
+		tag = "飞书群"
+	}
+	sender := tm.SenderName
+	if sender == "" {
+		sender = "同事"
+	}
+	a.addLog("💬 [%s] %s: %s", tag, sender, tm.Text)
+
+	var notif *protocol.Notification
+	if (mentionedMe || mentionedBot) && tm.SenderType != "bot" {
+		title := fmt.Sprintf("💬 飞书群 @你 [%s]", tag)
+		if !mentionedMe && mentionedBot {
+			title = fmt.Sprintf("🤖 飞书群 @机器人 [%s]", tag)
+		}
+		notif = &protocol.Notification{
+			ID:        newID("notif"),
+			Level:     "warning",
+			Title:     title,
+			Subtitle:  fmt.Sprintf("%s 发来新反馈（可在看板一键发给 Agent 或自动修复）", sender),
+			Body:      tm.Text,
+			CreatedAt: time.Now().UTC(),
+		}
+	}
+	a.notifyUI(notif)
+
+	// Optional auto-trigger: when enabled, automatically dispatch the bound coding Agent to inspect & fix
+	if autoFixOnMention && (mentionedMe || mentionedBot) && tm.SenderType != "bot" {
+		coolKey := tm.IssueKey
+		if coolKey == "" {
+			coolKey = tm.RootID
+		}
+		if coolKey == "" {
+			coolKey = "global"
+		}
+		a.mu.Lock()
+		lastAt := a.mentionFixAt[coolKey]
+		shouldTrigger := time.Since(lastAt) >= 60*time.Second
+		if shouldTrigger {
+			a.mentionFixAt[coolKey] = time.Now()
+		}
+		a.mu.Unlock()
+		if shouldTrigger {
+			go func() {
+				if err := a.TriggerFeishuAutoFix(ctx, tm.IssueKey, "", ""); err != nil {
+					a.addLog("⚠️ 飞书 @反馈自动修复启动失败: %v", err)
+				}
+			}()
+		}
+	}
+}
+
+// BuildFeishuAgentPrompt composes a complete, ready-to-paste prompt combining the Yunxiao task info
+// and the full chronological Feishu thread context so a coding Agent can inspect and fix immediately.
+func (a *Agent) BuildFeishuAgentPrompt(issueKey, issueTitle, branch string, msgs []protocol.ThreadMessage) string {
+	var b strings.Builder
+	b.WriteString("【飞书研发群最新反馈 / 协同上下文】\n")
+	if issueKey != "" {
+		b.WriteString("关联工单: " + issueKey)
+		if issueTitle != "" {
+			b.WriteString(" · " + issueTitle)
+		}
+		b.WriteString("\n")
+	}
+	if branch != "" {
+		b.WriteString("当前分支: " + branch + "\n")
+	}
+	b.WriteString("\n群聊完整上下文（按时间顺序）：\n")
+
+	ordered := append([]protocol.ThreadMessage(nil), msgs...)
+	sort.Slice(ordered, func(i, j int) bool {
+		return ordered[i].CreatedAt.Before(ordered[j].CreatedAt)
+	})
+	if len(ordered) > 12 {
+		ordered = ordered[len(ordered)-12:]
+	}
+	for _, m := range ordered {
+		sender := m.SenderName
+		if sender == "" {
+			sender = m.SenderID
+		}
+		if sender == "" {
+			sender = "群成员"
+		}
+		b.WriteString(fmt.Sprintf("- [%s] %s: %s\n", m.CreatedAt.Local().Format("15:04"), sender, m.Text))
+	}
+	b.WriteString("\n请根据上述飞书群里同事反馈的问题或拍板口径：\n")
+	b.WriteString("1. 先核对当前任务代码逻辑，定位具体原因；\n")
+	b.WriteString("2. 按群里对齐的口径原地修复并跑通相关单测；\n")
+	b.WriteString("3. 修改完成后按 MeshBot 规范调用 `mesh_review_local(wait=true)` 复审。\n")
+	return b.String()
+}
+
+// TriggerFeishuAutoFix dispatches the local coding Agent (preferring the task's bound agent_session)
+// to inspect and fix code based on the latest Feishu group feedback for issueKey.
+func (a *Agent) TriggerFeishuAutoFix(ctx context.Context, issueKey, repoPath, customPrompt string) error {
+	a.mu.RLock()
+	// Locate local repo path
+	localPath := strings.TrimSpace(repoPath)
+	var repoName, repoID, branch string
+	for _, r := range a.cfg.Repos {
+		if !r.IsEnabled() {
+			continue
+		}
+		if localPath != "" && r.Path == localPath {
+			repoName = r.Name
+			repoID = r.RepoID
+			break
+		}
+		if issueKey != "" && strings.EqualFold(r.LinkedIssueKey, issueKey) {
+			localPath = r.Path
+			repoName = r.Name
+			repoID = r.RepoID
+			break
+		}
+	}
+	if localPath == "" {
+		for _, r := range a.cfg.Repos {
+			if r.IsEnabled() {
+				localPath = r.Path
+				repoName = r.Name
+				repoID = r.RepoID
+				break
+			}
+		}
+	}
+	agentSession := a.repoSessions[localPath]
+	var matchedMsgs []protocol.ThreadMessage
+	for _, tm := range a.state.ThreadMessages {
+		if issueKey == "" || strings.EqualFold(tm.IssueKey, issueKey) {
+			matchedMsgs = append(matchedMsgs, tm)
+		}
+	}
+	selfID := a.cfg.PeerID
+	selfName := a.cfg.DisplayName
+	a.mu.RUnlock()
+
+	if localPath == "" {
+		return fmt.Errorf("未找到已启用的本地监听仓库")
+	}
+	if st, err := gitops.InspectRepo(ctx, localPath, repoID, repoName); err == nil {
+		branch = st.Branch
+	}
+
+	prompt := strings.TrimSpace(customPrompt)
+	if prompt == "" {
+		prompt = a.BuildFeishuAgentPrompt(issueKey, "", branch, matchedMsgs)
+	}
+	summary := "响应飞书群 @反馈自动排查与修复"
+	if issueKey != "" {
+		summary = fmt.Sprintf("[%s] 响应飞书群 @反馈自动排查与修复", issueKey)
+	}
+	synth := protocol.ReviewReport{
+		ReportID:     newID("feishu-fix"),
+		PeerID:       selfID,
+		DisplayName:  selfName,
+		RepoID:       repoID,
+		RepoName:     repoName,
+		Branch:       branch,
+		AgentSession: agentSession,
+		Status:       protocol.ReviewIssues,
+		Summary:      summary,
+		FixPrompt:    prompt,
+		CreatedAt:    time.Now().UTC(),
+	}
+	a.addLog("⚡ 已根据飞书群反馈启动自动修复 [%s] (仓库=%s, 会话=%s)", issueKey, repoName, agentSession)
+	go a.runAutoFixLoop(ctx, localPath, synth)
+	return nil
 }

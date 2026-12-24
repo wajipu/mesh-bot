@@ -1,6 +1,7 @@
 package notify
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/hmac"
@@ -34,15 +35,34 @@ import (
 // and simple Custom Group Webhook (WebhookURL + optional Secret).
 // Single-person review reminders stay in the local status bar and are NOT sent to Feishu.
 type FeishuConfig struct {
-	Enabled             bool   `json:"enabled"`
-	UseLarkCLI          bool   `json:"use_lark_cli,omitempty"` // Prefer local personal lark-cli agent so each dev's Bot speaks with their own identity
-	AppID               string `json:"app_id,omitempty"`
-	AppSecret           string `json:"app_secret,omitempty"`
-	ChatID              string `json:"chat_id,omitempty"`
-	WebhookURL          string `json:"webhook_url,omitempty"`
-	Secret              string `json:"secret,omitempty"` // Optional custom webhook signature secret
-	NotifyConflicts     bool   `json:"notify_conflicts"`
-	NotifyNeedsDecision bool   `json:"notify_needs_decision"`
+	Enabled             bool              `json:"enabled"`
+	UseLarkCLI          bool              `json:"use_lark_cli,omitempty"` // Prefer local personal lark-cli agent so each dev's Bot speaks & listens with their own identity
+	AppID               string            `json:"app_id,omitempty"`
+	AppSecret           string            `json:"app_secret,omitempty"`
+	ChatID              string            `json:"chat_id,omitempty"`
+	StageChatMap        map[string]string `json:"stage_chat_map,omitempty"`      // Project stage code (e.g. "[汇付]") -> Feishu group chat_id
+	AutoFixOnMention    bool              `json:"auto_fix_on_mention,omitempty"` // Automatically trigger coding Agent fix loop when @mentioned in project Feishu group
+	WebhookURL          string            `json:"webhook_url,omitempty"`
+	Secret              string            `json:"secret,omitempty"` // Optional custom webhook signature secret
+	NotifyConflicts     bool              `json:"notify_conflicts"`
+	NotifyNeedsDecision bool              `json:"notify_needs_decision"`
+}
+
+// ChatIDForStage returns the Feishu group chat_id mapped to the given project stage code,
+// falling back to the default ChatID if no stage-specific mapping exists.
+func (c FeishuConfig) ChatIDForStage(stage string) string {
+	stage = strings.TrimSpace(stage)
+	if stage != "" && len(c.StageChatMap) > 0 {
+		if cid := strings.TrimSpace(c.StageChatMap[stage]); cid != "" {
+			return cid
+		}
+	}
+	return strings.TrimSpace(c.ChatID)
+}
+
+// HasLarkCLI reports whether the developer's personal lark-cli binary is installed on this machine.
+func HasLarkCLI() bool {
+	return resolveLarkCLIBin() != ""
 }
 
 // DefaultFeishuConfig returns default Feishu routing settings.
@@ -275,6 +295,7 @@ func (c *FeishuClient) handleMessage(ctx context.Context, event *larkim.P2Messag
 	// Forward group/thread message to Hub listener so all teammates' Kanban cards & @mention alerts update live
 	if cb.OnGroupMessage != nil && rawText != "" {
 		tm := protocol.ThreadMessage{
+			ChatID:    chatID,
 			Mentions:  mentions,
 			Text:      rawText,
 			CreatedAt: time.Now().UTC(),
@@ -290,9 +311,14 @@ func (c *FeishuClient) handleMessage(ctx context.Context, event *larkim.P2Messag
 		} else if tm.ParentID != "" {
 			tm.RootID = tm.ParentID
 		}
-		if event.Event.Sender != nil && event.Event.Sender.SenderId != nil && event.Event.Sender.SenderId.OpenId != nil {
-			tm.SenderID = *event.Event.Sender.SenderId.OpenId
-			tm.SenderName = c.resolveSenderName(ctx, chatID, tm.SenderID)
+		if event.Event.Sender != nil {
+			if event.Event.Sender.SenderType != nil {
+				tm.SenderType = *event.Event.Sender.SenderType
+			}
+			if event.Event.Sender.SenderId != nil && event.Event.Sender.SenderId.OpenId != nil {
+				tm.SenderID = *event.Event.Sender.SenderId.OpenId
+				tm.SenderName = c.resolveSenderName(ctx, chatID, tm.SenderID)
+			}
 		}
 		cb.OnGroupMessage(tm)
 	}
@@ -1035,4 +1061,202 @@ func (c *FeishuClient) resolveSenderName(ctx context.Context, chatID, openID str
 	name := c.memberNames[openID]
 	c.mu.Unlock()
 	return name
+}
+
+// StartLarkCLIListener streams real-time Feishu group messages using the developer's own personal `lark-cli`
+// (`lark-cli event consume im.message.receive_v1 --as bot`), requiring zero shared AppID/AppSecret.
+// Per lark-event contract, stdin is kept open and closed gracefully on ctx.Done() (never kill -9).
+func StartLarkCLIListener(
+	ctx context.Context,
+	allowedChats func() map[string]bool,
+	onMsg func(protocol.ThreadMessage),
+	onLog func(string),
+) error {
+	bin := resolveLarkCLIBin()
+	if bin == "" {
+		return fmt.Errorf("未检测到本机 lark-cli")
+	}
+
+	cmd := exec.Command(bin, "event", "consume", "im.message.receive_v1", "--as", "bot")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return err
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		return err
+	}
+
+	// Graceful shutdown: closing stdin triggers clean lark-cli exit (reason: signal)
+	go func() {
+		<-ctx.Done()
+		_ = stdin.Close()
+	}()
+
+	// Drain stderr and log ready / error signals
+	go func() {
+		sc := bufio.NewScanner(stderr)
+		sc.Buffer(make([]byte, 16*1024), 512*1024)
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if line == "" {
+				continue
+			}
+			if strings.Contains(line, "[event] ready") && onLog != nil {
+				onLog("👂 个人 lark-cli 飞书群监听已就绪 (im.message.receive_v1)")
+			} else if strings.HasPrefix(line, "{") && strings.Contains(line, `"ok":false`) && onLog != nil {
+				onLog("⚠️ 个人 lark-cli 监听提示: " + truncateRunes(line, 120))
+			}
+		}
+	}()
+
+	// Cache chat member names via lark-cli im +chat-members-list on demand
+	var (
+		nameMu    sync.RWMutex
+		nameCache = make(map[string]string)
+		chatFetch = make(map[string]time.Time)
+	)
+	resolveNameViaCLI := func(chatID, openID string) string {
+		if openID == "" || chatID == "" {
+			return ""
+		}
+		nameMu.RLock()
+		if n := nameCache[openID]; n != "" {
+			nameMu.RUnlock()
+			return n
+		}
+		last := chatFetch[chatID]
+		nameMu.RUnlock()
+		if time.Since(last) < 10*time.Minute {
+			return ""
+		}
+		nameMu.Lock()
+		chatFetch[chatID] = time.Now()
+		nameMu.Unlock()
+
+		qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(qCtx, bin, "im", "+chat-members-list", "--chat-id", chatID, "--as", "user").Output()
+		if err != nil {
+			return ""
+		}
+		var parsed struct {
+			Data struct {
+				Items []struct {
+					MemberID string `json:"member_id"`
+					OpenID   string `json:"open_id"`
+					Name     string `json:"name"`
+				} `json:"items"`
+			} `json:"data"`
+			Items []struct {
+				MemberID string `json:"member_id"`
+				OpenID   string `json:"open_id"`
+				Name     string `json:"name"`
+			} `json:"items"`
+		}
+		if json.Unmarshal(out, &parsed) == nil {
+			nameMu.Lock()
+			for _, it := range append(parsed.Items, parsed.Data.Items...) {
+				id := strings.TrimSpace(it.MemberID)
+				if id == "" {
+					id = strings.TrimSpace(it.OpenID)
+				}
+				if id != "" && strings.TrimSpace(it.Name) != "" {
+					nameCache[id] = strings.TrimSpace(it.Name)
+				}
+			}
+			res := nameCache[openID]
+			nameMu.Unlock()
+			return res
+		}
+		return ""
+	}
+
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var ev struct {
+			ChatID     string `json:"chat_id"`
+			ChatType   string `json:"chat_type"`
+			Content    string `json:"content"`
+			MessageID  string `json:"message_id"`
+			ID         string `json:"id"`
+			RootID     string `json:"root_id"`
+			ReplyTo    string `json:"reply_to"`
+			SenderID   string `json:"sender_id"`
+			SenderType string `json:"sender_type"`
+			Mentions   []struct {
+				ID   string `json:"id"`
+				Key  string `json:"key"`
+				Name string `json:"name"`
+			} `json:"mentions"`
+		}
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			continue
+		}
+		if allowedChats != nil {
+			allowed := allowedChats()
+			if len(allowed) > 0 && !allowed[ev.ChatID] {
+				continue
+			}
+		}
+		rawText := strings.TrimSpace(ev.Content)
+		if rawText == "" {
+			continue
+		}
+		var mentions []string
+		for _, m := range ev.Mentions {
+			name := strings.TrimSpace(m.Name)
+			if name != "" {
+				mentions = append(mentions, name)
+				if m.Key != "" {
+					rawText = strings.ReplaceAll(rawText, m.Key, "@"+name)
+				}
+				if m.ID != "" {
+					nameMu.Lock()
+					nameCache[m.ID] = name
+					nameMu.Unlock()
+				}
+			}
+		}
+		msgID := ev.MessageID
+		if msgID == "" {
+			msgID = ev.ID
+		}
+		rootID := ev.RootID
+		if rootID == "" {
+			rootID = ev.ReplyTo
+		}
+		tm := protocol.ThreadMessage{
+			MessageID:  msgID,
+			ChatID:     ev.ChatID,
+			RootID:     rootID,
+			ParentID:   ev.ReplyTo,
+			SenderID:   ev.SenderID,
+			SenderName: resolveNameViaCLI(ev.ChatID, ev.SenderID),
+			SenderType: ev.SenderType,
+			Mentions:   mentions,
+			Text:       rawText,
+			CreatedAt:  time.Now().UTC(),
+		}
+		if onMsg != nil {
+			onMsg(tm)
+		}
+	}
+
+	return cmd.Wait()
 }
