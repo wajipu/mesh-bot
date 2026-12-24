@@ -100,7 +100,26 @@ func SyncAgentIntegrations() SyncResult {
 		}
 	}
 
-	// 3. Upsert global workflow rules idempotently
+	// 3b. Register lightweight PostToolUse inbox hook in Claude Code & Codex so running Agents
+	// automatically receive live Feishu @mentions / teammate feedback matched to their PWD + git branch.
+	claudeSettings := filepath.Join(home, ".claude", "settings.json")
+	if fileExists(claudeSettings) {
+		if changed, err := upsertPostToolUseHook(claudeSettings, exe); err != nil {
+			res.Errors = append(res.Errors, "claude hook: "+err.Error())
+		} else if changed {
+			res.MCPUpdated++
+		}
+	}
+	codexHooks := filepath.Join(home, ".codex", "hooks.json")
+	if fileExists(codexHooks) {
+		if changed, err := upsertPostToolUseHook(codexHooks, exe); err != nil {
+			res.Errors = append(res.Errors, "codex hook: "+err.Error())
+		} else if changed {
+			res.MCPUpdated++
+		}
+	}
+
+	// 4. Upsert global workflow rules idempotently
 	ruleBody := strings.TrimSpace(meshbot.RuleMD)
 	ruleTargets := []string{}
 	if dirExists(filepath.Join(home, ".gemini")) {
@@ -239,4 +258,71 @@ func fileExists(p string) bool {
 func isSymlink(p string) bool {
 	st, err := os.Lstat(p)
 	return err == nil && st.Mode()&os.ModeSymlink != 0
+}
+
+// upsertPostToolUseHook idempotently registers `<exe> inbox --mark-read` under `hooks.PostToolUse`
+// in Claude Code (~/.claude/settings.json) and Codex (~/.codex/hooks.json).
+func upsertPostToolUseHook(path, exe string) (bool, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false, err
+	}
+	var root map[string]any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return false, err
+	}
+	hooksMap, ok := root["hooks"].(map[string]any)
+	if !ok {
+		hooksMap = make(map[string]any)
+		root["hooks"] = hooksMap
+	}
+	postList, _ := hooksMap["PostToolUse"].([]any)
+	wantCmd := fmt.Sprintf("%q inbox --mark-read", exe)
+
+	// Check if an existing mesh-bot inbox hook is already present and up to date
+	for i, item := range postList {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		inner, _ := m["hooks"].([]any)
+		for j, h := range inner {
+			hm, ok := h.(map[string]any)
+			if !ok {
+				continue
+			}
+			cmdStr, _ := hm["command"].(string)
+			if strings.Contains(cmdStr, "inbox --mark-read") && strings.Contains(cmdStr, "mesh-bot") {
+				if cmdStr == wantCmd {
+					return false, nil
+				}
+				hm["command"] = wantCmd
+				inner[j] = hm
+				m["hooks"] = inner
+				postList[i] = m
+				hooksMap["PostToolUse"] = postList
+				out, err := json.MarshalIndent(root, "", "  ")
+				if err != nil {
+					return false, err
+				}
+				return true, os.WriteFile(path, append(out, '\n'), 0o644)
+			}
+		}
+	}
+
+	entry := map[string]any{
+		"hooks": []any{
+			map[string]any{
+				"type":    "command",
+				"command": wantCmd,
+				"timeout": 3,
+			},
+		},
+	}
+	hooksMap["PostToolUse"] = append(postList, entry)
+	out, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return false, err
+	}
+	return true, os.WriteFile(path, append(out, '\n'), 0o644)
 }

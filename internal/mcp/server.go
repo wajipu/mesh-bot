@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -310,13 +311,16 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		for time.Now().Before(deadline) {
 			st, err := s.fetchState(ctx)
 			if err == nil && !anyRunning(st) {
-				return buildReviewVerdict(st), false
+				res := buildReviewVerdict(st)
+				s.attachFeishuInbox(ctx, res, repoPath, "", agentSession)
+				return res, false
 			}
 			time.Sleep(2 * time.Second)
 		}
 		st, _ := s.fetchState(ctx)
 		out := buildReviewVerdict(st)
 		out["timeout"] = true
+		s.attachFeishuInbox(ctx, out, repoPath, "", agentSession)
 		return out, false
 
 	case "mesh_check_conflicts":
@@ -406,6 +410,9 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		if err != nil {
 			return map[string]any{"error": err.Error()}, true
 		}
+		ik, _ := args["workitem_id"].(string)
+		rp, _ := args["repo_path"].(string)
+		s.attachFeishuInbox(ctx, resp, rp, ik, "")
 		return resp, false
 
 	case "mesh_unlink_issue":
@@ -426,6 +433,8 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		if err != nil {
 			return map[string]any{"error": err.Error()}, true
 		}
+		rp, _ := args["repo_path"].(string)
+		s.attachFeishuInbox(ctx, resp, rp, "", "")
 		return resp, false
 
 	case "mesh_thread_context":
@@ -703,5 +712,48 @@ func buildThreadContext(st *protocol.HubState, issueKey string, mentionOnly bool
 	return map[string]any{
 		"total_threads": len(threadsOut),
 		"threads":       threadsOut,
+	}
+}
+
+// attachFeishuInbox opportunistically fetches unread Feishu messages for the active repo/issue
+// and attaches them as `feishu_inbox` on MCP tool responses so running Agents see live teammate feedback automatically.
+func (s *Server) attachFeishuInbox(ctx context.Context, out map[string]any, repoPath, issueKey, sessionID string) {
+	if out == nil {
+		return
+	}
+	q := url.Values{}
+	if strings.TrimSpace(repoPath) != "" {
+		q.Set("repo", strings.TrimSpace(repoPath))
+	}
+	if strings.TrimSpace(issueKey) != "" {
+		q.Set("issue", strings.TrimSpace(issueKey))
+	}
+	if strings.TrimSpace(sessionID) != "" {
+		q.Set("session", strings.TrimSpace(sessionID))
+	}
+	q.Set("mark_read", "true")
+
+	qCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(qCtx, http.MethodGet, s.localAPIURL+"/api/v1/inbox?"+q.Encode(), nil)
+	if err != nil {
+		return
+	}
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	var inbox struct {
+		Count    int              `json:"count"`
+		IssueKey string           `json:"issue_key"`
+		Messages []map[string]any `json:"messages"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&inbox); err == nil && inbox.Count > 0 {
+		out["feishu_inbox"] = map[string]any{
+			"notice":    "检测到飞书研发群有新的同事反馈/@提及，请先核对以下最新口径再决定下一步操作",
+			"issue_key": inbox.IssueKey,
+			"messages":  inbox.Messages,
+		}
 	}
 }

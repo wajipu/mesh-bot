@@ -59,6 +59,7 @@ type Agent struct {
 	issueNotes       map[string]string         // serialNumber -> latest stage/blocked note
 	repoIDToPath     map[string]string
 	mentionFixAt     map[string]time.Time      // issueKey -> last auto-fix trigger time from Feishu @mention
+	deliveredInbox   map[string]bool           // consumerKey|messageID -> already delivered to running Agent
 	larkCLIListening bool
 	onUpdate         UpdateHandler
 	cancel           context.CancelFunc
@@ -102,8 +103,9 @@ func New(cfg *config.Config, cfgPath string) *Agent {
 		activeReviews: make(map[string]inFlightReview),
 		repoSessions:  make(map[string]string),
 		issueNotes:    make(map[string]string),
-		repoIDToPath:  make(map[string]string),
-		mentionFixAt:  make(map[string]time.Time),
+		repoIDToPath:   make(map[string]string),
+		mentionFixAt:   make(map[string]time.Time),
+		deliveredInbox: make(map[string]bool),
 		state: protocol.HubState{
 			HubURL:    cfg.HubURL,
 			Connected: false,
@@ -2254,6 +2256,18 @@ func (a *Agent) startLocalAPI(addr string) error {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(a.State())
 	})
+	mux.HandleFunc("/api/v1/inbox", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		repoPath := strings.TrimSpace(q.Get("repo"))
+		branch := strings.TrimSpace(q.Get("branch"))
+		issueKey := strings.ToUpper(strings.TrimSpace(q.Get("issue")))
+		sessionID := strings.TrimSpace(q.Get("session"))
+		markRead := q.Get("mark_read") == "1" || strings.EqualFold(q.Get("mark_read"), "true")
+
+		out := a.ConsumeInbox(repoPath, branch, issueKey, sessionID, markRead)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(out)
+	})
 	mux.HandleFunc("/api/v1/trigger/commit", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			RepoPath     string `json:"repo_path"`
@@ -2825,4 +2839,110 @@ func (a *Agent) TriggerFeishuAutoFix(ctx context.Context, issueKey, repoPath, cu
 	a.addLog("⚡ 已根据飞书群反馈启动自动修复 [%s] (仓库=%s, 会话=%s)", issueKey, repoName, agentSession)
 	go a.runAutoFixLoop(ctx, localPath, synth)
 	return nil
+}
+
+// ConsumeInbox returns unread Feishu group messages relevant to a live coding Agent's working directory / branch / issue,
+// ensuring multi-session isolation (an Agent in repo A never receives messages for repo B's issue).
+func (a *Agent) ConsumeInbox(repoPath, branch, issueKey, sessionID string, markRead bool) map[string]any {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	// Record live session -> repo binding so MeshBot knows which session owns this repo
+	matchedRepo := false
+	resolvedRepo := ""
+	if repoPath != "" {
+		cleanRepo := filepath.Clean(repoPath)
+		for _, r := range a.cfg.Repos {
+			if !r.IsEnabled() {
+				continue
+			}
+			rc := filepath.Clean(r.Path)
+			if cleanRepo == rc || strings.HasPrefix(cleanRepo, rc+string(filepath.Separator)) {
+				matchedRepo = true
+				resolvedRepo = rc
+				if issueKey == "" && r.LinkedIssueKey != "" {
+					issueKey = strings.ToUpper(strings.TrimSpace(r.LinkedIssueKey))
+				}
+				if sessionID != "" {
+					a.repoSessions[rc] = sessionID
+				}
+				break
+			}
+		}
+	}
+	if issueKey == "" && branch != "" {
+		if m := agentIssueKeyRe.FindStringSubmatch(strings.ToUpper(branch)); len(m) == 2 {
+			issueKey = m[1]
+		}
+	}
+
+	// If caller passed a repo path that isn't monitored by MeshBot and has no issueKey, stay silent (zero noise)
+	if repoPath != "" && !matchedRepo && issueKey == "" {
+		return map[string]any{"count": 0, "messages": []any{}}
+	}
+
+	consumerKey := sessionID
+	if consumerKey == "" {
+		consumerKey = issueKey
+	}
+	if consumerKey == "" {
+		consumerKey = resolvedRepo
+	}
+	if consumerKey == "" {
+		consumerKey = "default"
+	}
+
+	cutoff := time.Now().Add(-30 * time.Minute)
+	var unread []protocol.ThreadMessage
+	for _, tm := range a.state.ThreadMessages {
+		if tm.MessageID == "" || tm.CreatedAt.Before(cutoff) {
+			continue
+		}
+		// Skip MeshBot's own status cards
+		if strings.Contains(tm.SenderName, "露娜") || strings.Contains(tm.Text, "MeshBot 内网协同状态") {
+			continue
+		}
+		// Match by issueKey when known; otherwise only include messages with @mentions
+		if issueKey != "" {
+			if !strings.EqualFold(tm.IssueKey, issueKey) && !strings.Contains(strings.ToUpper(tm.Text), issueKey) {
+				continue
+			}
+		} else if len(tm.Mentions) == 0 {
+			continue
+		}
+		delivKey := consumerKey + "|" + tm.MessageID
+		if a.deliveredInbox[delivKey] {
+			continue
+		}
+		unread = append(unread, tm)
+		if markRead {
+			a.deliveredInbox[delivKey] = true
+		}
+	}
+
+	// Return chronological order (oldest -> newest) for natural reading
+	sort.Slice(unread, func(i, j int) bool {
+		return unread[i].CreatedAt.Before(unread[j].CreatedAt)
+	})
+	msgs := make([]map[string]any, 0, len(unread))
+	for _, m := range unread {
+		sender := m.SenderName
+		if sender == "" {
+			sender = m.SenderID
+		}
+		msgs = append(msgs, map[string]any{
+			"message_id": m.MessageID,
+			"issue_key":  m.IssueKey,
+			"sender":     sender,
+			"mentions":   m.Mentions,
+			"text":       m.Text,
+			"created_at": m.CreatedAt.Local().Format("15:04:05"),
+		})
+	}
+	return map[string]any{
+		"count":     len(msgs),
+		"issue_key": issueKey,
+		"repo":      resolvedRepo,
+		"messages":  msgs,
+	}
 }

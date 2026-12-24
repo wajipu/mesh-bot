@@ -1440,28 +1440,26 @@ func (u *appUI) renderKanbanColumn(c *ui.Context, th *ui.Theme, title string, do
 				// ── 5. 飞书话题实时跟进（含一键发给 Agent / 自动修复） ──
 				if len(card.threadMessages) > 0 {
 					ui.Column(c).FillWidth().Padding(5, 7).Radius(6).Background(subtleBg).Gap(4).Children(func() {
-						ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-							ui.Text(c, fmt.Sprintf("💬 飞书新反馈 (%d)", len(card.threadMessages))).FontSize(9.5).Bold().TextColor(th.Accent)
-							ui.Row(c).Gap(4).Children(func() {
-								iKey := card.issueKey
-								iTitle := card.issueTitle
-								iBranch := card.branch
-								tMsgs := card.threadMessages
-								if ui.Button(c, "发给Agent").Clicked() {
-									prompt := u.ag.BuildFeishuAgentPrompt(iKey, iTitle, iBranch, tMsgs)
-									mygo.Clipboard.WriteText(prompt)
-									u.showToast("已复制飞书反馈上下文，可直接粘贴给 Agent")
-								}
-								if ui.Button(c, "自动修复").Clicked() {
-									go func() {
-										if err := u.ag.TriggerFeishuAutoFix(u.ctx, iKey, "", ""); err != nil {
-											u.showToast("启动自动修复失败: " + err.Error())
-										} else {
-											u.showToast("已按飞书反馈启动 Agent 自动排查修复")
-										}
-									}()
-								}
-							})
+						ui.Text(c, fmt.Sprintf("💬 飞书新反馈 (%d)", len(card.threadMessages))).FontSize(9.5).Bold().TextColor(th.Accent)
+						ui.Row(c).FillWidth().Gap(4).Children(func() {
+							iKey := card.issueKey
+							iTitle := card.issueTitle
+							iBranch := card.branch
+							tMsgs := card.threadMessages
+							if ui.Button(c, "发给Agent").Grow(1).Clicked() {
+								prompt := u.ag.BuildFeishuAgentPrompt(iKey, iTitle, iBranch, tMsgs)
+								mygo.Clipboard.WriteText(prompt)
+								u.showToast("已复制飞书反馈上下文，可直接粘贴给 Agent")
+							}
+							if ui.Button(c, "自动修复").Grow(1).Clicked() {
+								go func() {
+									if err := u.ag.TriggerFeishuAutoFix(u.ctx, iKey, "", ""); err != nil {
+										u.showToast("启动自动修复失败: " + err.Error())
+									} else {
+										u.showToast("已按飞书反馈启动 Agent 自动排查修复")
+									}
+								}()
+							}
 						})
 						maxT := 2
 						if expanded {

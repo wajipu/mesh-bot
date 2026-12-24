@@ -409,12 +409,8 @@ func (c *FeishuClient) sendTopicPostReturningID(ctx context.Context, title, body
 	if c.IsAppMode() {
 		postContent := map[string]any{
 			"zh_cn": map[string]any{
-				"title": title,
-				"content": [][]map[string]any{
-					{
-						{"tag": "text", "text": bodyText},
-					},
-				},
+				"title":   title,
+				"content": buildFeishuPostParagraphs(bodyText),
 			},
 		}
 		raw, _ := json.Marshal(postContent)
@@ -592,8 +588,12 @@ func (c *FeishuClient) SendConflictCard(ctx context.Context, rep protocol.Confli
 	}
 
 	title := fmt.Sprintf("⚠️ 跨人代码冲突：%s ↔ %s（%s）", rep.SourceName, rep.TargetName, rep.RepoName)
+	mentionsLine := c.resolveMentionLine(ctx, rep.SourceName, rep.TargetName)
 	rootBody := fmt.Sprintf("涉及分支：%s ↔ %s\n冲突类型：%s\n结论：%s",
 		rep.SourceBranch, rep.TargetBranch, kindLabel, rep.Summary)
+	if mentionsLine != "" {
+		rootBody = "提醒：" + mentionsLine + "\n" + rootBody
+	}
 	mdForCLI := fmt.Sprintf("**%s**\n%s", title, rootBody)
 
 	var detail strings.Builder
@@ -651,7 +651,11 @@ func (c *FeishuClient) SendConflictCard(ctx context.Context, rep protocol.Confli
 // SendNeedsDecisionCard pushes a team-alignment topic when a commit needs architectural/contract decision.
 func (c *FeishuClient) SendNeedsDecisionCard(ctx context.Context, rep protocol.ReviewReport) error {
 	title := fmt.Sprintf("🤔 接口/口径需拍板：%s（%s）", rep.RepoName, rep.DisplayName)
+	mentionsLine := c.resolveMentionLine(ctx, rep.DisplayName)
 	rootBody := fmt.Sprintf("分支：%s\n摘要：%s", rep.Branch, rep.Summary)
+	if mentionsLine != "" {
+		rootBody = "提醒：" + mentionsLine + "\n" + rootBody
+	}
 	mdForCLI := fmt.Sprintf("**%s**\n%s", title, rootBody)
 
 	var detail strings.Builder
@@ -1424,4 +1428,177 @@ func cleanLarkRichContent(s string) string {
 		s = s[:start] + repl + s[start+endTag+5:]
 	}
 	return strings.TrimSpace(s)
+}
+
+// resolveMentionLine resolves teammate handles (e.g. wajipu, yangjian, changhao) against the Feishu group
+// member list and returns real `<at user_id="ou_xxx">姓名</at>` tags so Feishu actually pings the involved peers.
+func (c *FeishuClient) resolveMentionLine(ctx context.Context, names ...string) string {
+	chatID := strings.TrimSpace(c.cfg.ChatID)
+	if chatID == "" || len(names) == 0 {
+		return ""
+	}
+	c.ensureMembersLoaded(ctx, chatID)
+
+	c.mu.RLock()
+	members := make(map[string]string, len(c.memberNames))
+	for k, v := range c.memberNames {
+		members[k] = v
+	}
+	c.mu.RUnlock()
+	if len(members) == 0 {
+		return ""
+	}
+
+	// Common ASCII handle -> Chinese surname/name hints for fast fuzzy matching
+	aliases := map[string][]string{
+		"wajipu":      {"瓦吉普", "阿卜杜"},
+		"yangjian":    {"杨建"},
+		"changhao":    {"常钢", "常浩"},
+		"changgang":   {"常钢"},
+		"anhao":       {"安浩"},
+		"xuxiaoqiang": {"徐肖强"},
+		"zhangsiyuan": {"张思远"},
+		"zhaojinhui":  {"赵金慧"},
+	}
+
+	seen := make(map[string]bool)
+	var tags []string
+	for _, raw := range names {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		lower := strings.ToLower(raw)
+		var hints []string
+		hints = append(hints, lower)
+		for k, vs := range aliases {
+			if strings.Contains(lower, k) || strings.Contains(k, lower) {
+				hints = append(hints, vs...)
+			}
+		}
+
+		matchedID, matchedName := "", ""
+		for openID, displayName := range members {
+			// Skip bot accounts when pinging human teammates
+			if strings.Contains(displayName, "飞书 CLI") || strings.Contains(displayName, "露娜") || strings.Contains(displayName, "小吉吉") {
+				continue
+			}
+			dnLower := strings.ToLower(displayName)
+			for _, h := range hints {
+				if h != "" && (strings.Contains(dnLower, strings.ToLower(h)) || strings.Contains(strings.ToLower(h), dnLower)) {
+					matchedID = openID
+					matchedName = displayName
+					break
+				}
+			}
+			if matchedID != "" {
+				break
+			}
+		}
+		if matchedID != "" && !seen[matchedID] {
+			seen[matchedID] = true
+			tags = append(tags, fmt.Sprintf(`<at user_id="%s">%s</at>`, matchedID, matchedName))
+		}
+	}
+	return strings.Join(tags, " ")
+}
+
+func (c *FeishuClient) ensureMembersLoaded(ctx context.Context, chatID string) {
+	c.mu.RLock()
+	last := c.memberFetched[chatID]
+	hasAny := len(c.memberNames) > 0
+	c.mu.RUnlock()
+	if hasAny && time.Since(last) < 10*time.Minute {
+		return
+	}
+	// Try Enterprise SDK first
+	if c.sdkClient != nil {
+		_ = c.resolveSenderName(ctx, chatID, "prefetch")
+		c.mu.RLock()
+		ok := len(c.memberNames) > 0
+		c.mu.RUnlock()
+		if ok {
+			return
+		}
+	}
+	// Fallback to personal lark-cli im +chat-members-list --as user
+	bin := resolveLarkCLIBin()
+	if bin == "" {
+		return
+	}
+	c.mu.Lock()
+	c.memberFetched[chatID] = time.Now()
+	c.mu.Unlock()
+
+	qCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(qCtx, bin, "im", "+chat-members-list", "--chat-id", chatID, "--as", "user").Output()
+	if err != nil {
+		return
+	}
+	rawJSON := extractFirstJSONObject(string(out))
+	if rawJSON == "" {
+		return
+	}
+	var parsed struct {
+		Data struct {
+			Users []struct {
+				MemberID string `json:"member_id"`
+				OpenID   string `json:"open_id"`
+				Name     string `json:"name"`
+			} `json:"users"`
+		} `json:"data"`
+	}
+	if json.Unmarshal([]byte(rawJSON), &parsed) == nil {
+		c.mu.Lock()
+		for _, u := range parsed.Data.Users {
+			id := strings.TrimSpace(u.MemberID)
+			if id == "" {
+				id = strings.TrimSpace(u.OpenID)
+			}
+			if id != "" && strings.TrimSpace(u.Name) != "" {
+				c.memberNames[id] = strings.TrimSpace(u.Name)
+			}
+		}
+		c.mu.Unlock()
+	}
+}
+
+// buildFeishuPostParagraphs converts text containing `<at user_id="ou_xxx">Name</at>` tags
+// into native Feishu `post` rich-text paragraph elements so Enterprise App posts also render real @mentions.
+func buildFeishuPostParagraphs(bodyText string) [][]map[string]any {
+	lines := strings.Split(bodyText, "\n")
+	paras := make([][]map[string]any, 0, len(lines))
+	for _, line := range lines {
+		var elems []map[string]any
+		rest := line
+		for {
+			start := strings.Index(rest, `<at user_id="`)
+			if start < 0 {
+				if rest != "" {
+					elems = append(elems, map[string]any{"tag": "text", "text": rest})
+				}
+				break
+			}
+			if start > 0 {
+				elems = append(elems, map[string]any{"tag": "text", "text": rest[:start]})
+			}
+			afterPrefix := rest[start+len(`<at user_id="`):]
+			quoteEnd := strings.Index(afterPrefix, `">`)
+			closeTag := strings.Index(afterPrefix, `</at>`)
+			if quoteEnd < 0 || closeTag < 0 || closeTag < quoteEnd+2 {
+				elems = append(elems, map[string]any{"tag": "text", "text": rest[start:]})
+				break
+			}
+			uid := afterPrefix[:quoteEnd]
+			uname := afterPrefix[quoteEnd+2 : closeTag]
+			elems = append(elems, map[string]any{"tag": "at", "user_id": uid, "user_name": uname})
+			rest = afterPrefix[closeTag+len(`</at>`):]
+		}
+		if len(elems) == 0 {
+			elems = append(elems, map[string]any{"tag": "text", "text": ""})
+		}
+		paras = append(paras, elems)
+	}
+	return paras
 }

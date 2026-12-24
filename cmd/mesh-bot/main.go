@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -60,6 +62,8 @@ func main() {
 		runYunxiao(args)
 	case "mcp":
 		runMCP(args)
+	case "inbox":
+		runInbox(args)
 	case "discover":
 		runDiscover()
 	case "-h", "--help", "help":
@@ -92,6 +96,7 @@ func printUsage() {
   mesh-bot yunxiao repos      通过本机 aliyun CLI 列出云效代码库及本机克隆匹配
   mesh-bot yunxiao branches   查询指定云效仓库最新活跃分支与提交记录
   mesh-bot mcp                启动异步 stdio MCP Server（供 agy/claude/codex/opencode 接入）
+  mesh-bot inbox              检查当前仓库/分支关联的飞书群未读反馈（供 Agent PostToolUse Hook 实时注入）
   mesh-bot discover           自动扫描局域网内正在运行的 MeshBot Hub
   mesh-bot version            显示当前版本与 Commit SHA
 
@@ -510,4 +515,110 @@ func acquireSingleInstanceLock(dir string) (*os.File, bool) {
 	_, _ = f.Seek(0, 0)
 	_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
 	return f, true
+}
+
+// runInbox checks MeshBot's local API for unread Feishu group messages relevant to the current
+// working directory & git branch. Designed for Claude Code / Codex PostToolUse hooks (<10ms, zero noise when empty).
+func runInbox(args []string) {
+	fs := flag.NewFlagSet("inbox", flag.ContinueOnError)
+	repoDir := fs.String("repo", "", "Working directory / git repo path (defaults to hook stdin cwd or $PWD)")
+	sessionID := fs.String("session", "", "Optional Agent session_id (defaults to hook stdin session_id)")
+	issueKey := fs.String("issue", "", "Optional Yunxiao issue key (e.g. UVUN-1901)")
+	markRead := fs.Bool("mark-read", true, "Mark returned messages as delivered for this session")
+	_ = fs.Parse(args)
+
+	// Non-blocking read of optional hook JSON payload from stdin (Claude Code / Codex pass {cwd, session_id})
+	if stat, err := os.Stdin.Stat(); err == nil && (stat.Mode()&os.ModeCharDevice) == 0 {
+		done := make(chan []byte, 1)
+		go func() {
+			var buf bytes.Buffer
+			_, _ = buf.ReadFrom(os.Stdin)
+			done <- buf.Bytes()
+		}()
+		select {
+		case raw := <-done:
+			var hookIn struct {
+				CWD       string `json:"cwd"`
+				SessionID string `json:"session_id"`
+			}
+			if json.Unmarshal(raw, &hookIn) == nil {
+				if *repoDir == "" && strings.TrimSpace(hookIn.CWD) != "" {
+					*repoDir = strings.TrimSpace(hookIn.CWD)
+				}
+				if *sessionID == "" && strings.TrimSpace(hookIn.SessionID) != "" {
+					*sessionID = strings.TrimSpace(hookIn.SessionID)
+				}
+			}
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+	if *repoDir == "" {
+		*repoDir, _ = os.Getwd()
+	}
+
+	// Best-effort fast git branch lookup (500ms cap)
+	branch := ""
+	if *repoDir != "" {
+		gCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		out, err := exec.CommandContext(gCtx, "git", "-C", *repoDir, "rev-parse", "--abbrev-ref", "HEAD").Output()
+		cancel()
+		if err == nil {
+			branch = strings.TrimSpace(string(out))
+		}
+	}
+
+	cfg, _ := config.Load(config.DefaultPath())
+	localAddr := "127.0.0.1:19820"
+	if cfg != nil && strings.TrimSpace(cfg.LocalAPIAddr) != "" {
+		localAddr = strings.TrimSpace(cfg.LocalAPIAddr)
+	}
+	if !strings.HasPrefix(localAddr, "http://") && !strings.HasPrefix(localAddr, "https://") {
+		localAddr = "http://" + localAddr
+	}
+
+	q := url.Values{}
+	if *repoDir != "" {
+		q.Set("repo", *repoDir)
+	}
+	if branch != "" {
+		q.Set("branch", branch)
+	}
+	if *issueKey != "" {
+		q.Set("issue", *issueKey)
+	}
+	if *sessionID != "" {
+		q.Set("session", *sessionID)
+	}
+	if *markRead {
+		q.Set("mark_read", "true")
+	}
+
+	client := &http.Client{Timeout: 1200 * time.Millisecond}
+	resp, err := client.Get(strings.TrimRight(localAddr, "/") + "/api/v1/inbox?" + q.Encode())
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	var inbox struct {
+		Count    int    `json:"count"`
+		IssueKey string `json:"issue_key"`
+		Messages []struct {
+			Sender    string   `json:"sender"`
+			Text      string   `json:"text"`
+			CreatedAt string   `json:"created_at"`
+			Mentions  []string `json:"mentions"`
+		} `json:"messages"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&inbox); err != nil || inbox.Count == 0 {
+		return
+	}
+
+	tag := inbox.IssueKey
+	if tag == "" {
+		tag = "当前任务"
+	}
+	fmt.Printf("\n[MeshBot 飞书群实时新反馈 · %s（共 %d 条，请先核对同事最新口径再继续）]\n", tag, inbox.Count)
+	for _, m := range inbox.Messages {
+		fmt.Printf("- [%s] %s: %s\n", m.CreatedAt, m.Sender, m.Text)
+	}
 }
