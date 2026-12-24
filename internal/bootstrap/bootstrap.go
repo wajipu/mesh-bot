@@ -260,8 +260,8 @@ func isSymlink(p string) bool {
 	return err == nil && st.Mode()&os.ModeSymlink != 0
 }
 
-// upsertPostToolUseHook idempotently registers `<exe> inbox --mark-read` under `hooks.PostToolUse`
-// in Claude Code (~/.claude/settings.json) and Codex (~/.codex/hooks.json).
+// upsertPostToolUseHook idempotently registers `<exe> inbox --mark-read` under both
+// `hooks.UserPromptSubmit` and `hooks.PostToolUse` in Claude Code (~/.claude/settings.json) and Codex (~/.codex/hooks.json).
 func upsertPostToolUseHook(path, exe string) (bool, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -276,50 +276,59 @@ func upsertPostToolUseHook(path, exe string) (bool, error) {
 		hooksMap = make(map[string]any)
 		root["hooks"] = hooksMap
 	}
-	postList, _ := hooksMap["PostToolUse"].([]any)
 	wantCmd := fmt.Sprintf("%q inbox --mark-read", exe)
+	changedAny := false
 
-	// Check if an existing mesh-bot inbox hook is already present and up to date
-	for i, item := range postList {
-		m, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		inner, _ := m["hooks"].([]any)
-		for j, h := range inner {
-			hm, ok := h.(map[string]any)
+	for _, eventName := range []string{"UserPromptSubmit", "PostToolUse"} {
+		list, _ := hooksMap[eventName].([]any)
+		found := false
+		for i, item := range list {
+			m, ok := item.(map[string]any)
 			if !ok {
 				continue
 			}
-			cmdStr, _ := hm["command"].(string)
-			if strings.Contains(cmdStr, "inbox --mark-read") && strings.Contains(cmdStr, "mesh-bot") {
-				if cmdStr == wantCmd {
-					return false, nil
+			inner, _ := m["hooks"].([]any)
+			for j, h := range inner {
+				hm, ok := h.(map[string]any)
+				if !ok {
+					continue
 				}
-				hm["command"] = wantCmd
-				inner[j] = hm
-				m["hooks"] = inner
-				postList[i] = m
-				hooksMap["PostToolUse"] = postList
-				out, err := json.MarshalIndent(root, "", "  ")
-				if err != nil {
-					return false, err
+				cmdStr, _ := hm["command"].(string)
+				if strings.Contains(cmdStr, "inbox --mark-read") && strings.Contains(cmdStr, "mesh-bot") {
+					found = true
+					if cmdStr != wantCmd {
+						hm["command"] = wantCmd
+						inner[j] = hm
+						m["hooks"] = inner
+						list[i] = m
+						hooksMap[eventName] = list
+						changedAny = true
+					}
+					break
 				}
-				return true, os.WriteFile(path, append(out, '\n'), 0o644)
 			}
+			if found {
+				break
+			}
+		}
+		if !found {
+			entry := map[string]any{
+				"hooks": []any{
+					map[string]any{
+						"type":    "command",
+						"command": wantCmd,
+						"timeout": 3,
+					},
+				},
+			}
+			hooksMap[eventName] = append(list, entry)
+			changedAny = true
 		}
 	}
 
-	entry := map[string]any{
-		"hooks": []any{
-			map[string]any{
-				"type":    "command",
-				"command": wantCmd,
-				"timeout": 3,
-			},
-		},
+	if !changedAny {
+		return false, nil
 	}
-	hooksMap["PostToolUse"] = append(postList, entry)
 	out, err := json.MarshalIndent(root, "", "  ")
 	if err != nil {
 		return false, err

@@ -527,8 +527,9 @@ func runInbox(args []string) {
 	markRead := fs.Bool("mark-read", true, "Mark returned messages as delivered for this session")
 	_ = fs.Parse(args)
 
-	// Non-blocking read of optional hook JSON payload from stdin (Claude Code / Codex pass {cwd, session_id})
+	// Non-blocking read of optional hook JSON payload from stdin (Claude Code / Codex pass {cwd, session_id, hook_event_name})
 	isHookInvocation := false
+	hookEventName := "PostToolUse"
 	if stat, err := os.Stdin.Stat(); err == nil && (stat.Mode()&os.ModeCharDevice) == 0 {
 		done := make(chan []byte, 1)
 		go func() {
@@ -539,11 +540,15 @@ func runInbox(args []string) {
 		select {
 		case raw := <-done:
 			var hookIn struct {
-				CWD       string `json:"cwd"`
-				SessionID string `json:"session_id"`
+				CWD           string `json:"cwd"`
+				SessionID     string `json:"session_id"`
+				HookEventName string `json:"hook_event_name"`
 			}
-			if json.Unmarshal(raw, &hookIn) == nil && (hookIn.CWD != "" || hookIn.SessionID != "") {
+			if json.Unmarshal(raw, &hookIn) == nil && (hookIn.CWD != "" || hookIn.SessionID != "" || hookIn.HookEventName != "") {
 				isHookInvocation = true
+				if strings.TrimSpace(hookIn.HookEventName) != "" {
+					hookEventName = strings.TrimSpace(hookIn.HookEventName)
+				}
 				if *repoDir == "" && strings.TrimSpace(hookIn.CWD) != "" {
 					*repoDir = strings.TrimSpace(hookIn.CWD)
 				}
@@ -625,10 +630,10 @@ func runInbox(args []string) {
 		fmt.Fprintf(&sb, "- [%s] %s: %s\n", m.CreatedAt, m.Sender, m.Text)
 	}
 	if isHookInvocation {
-		// Claude Code & Codex PostToolUse official JSON format for injecting context directly into the active turn
+		// Claude Code & Codex official JSON format for injecting context directly into the active turn
 		payload := map[string]any{
 			"hookSpecificOutput": map[string]any{
-				"hookEventName":     "PostToolUse",
+				"hookEventName":     hookEventName,
 				"additionalContext": strings.TrimSpace(sb.String()),
 			},
 		}

@@ -3032,6 +3032,16 @@ func (a *Agent) ConsumeInbox(repoPath, branch, issueKey, sessionID string, markR
 			"created_at": m.CreatedAt.Local().Format("15:04:05"),
 		})
 	}
+	if len(msgs) > 0 && markRead {
+		sid := sessionID
+		if len(sid) > 12 {
+			sid = sid[:12]
+		}
+		if sid == "" {
+			sid = "local"
+		}
+		go a.addLog("📥 已通过 Hook/MCP 注入 %d 条飞书反馈到活跃 Agent (%s)", len(msgs), sid)
+	}
 	return map[string]any{
 		"count":     len(msgs),
 		"issue_key": issueKey,
