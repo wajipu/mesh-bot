@@ -166,6 +166,13 @@ func (r *Runner) SelfReview(ctx context.Context, repoPath string, snap protocol.
 		wipTag = "含未提交 WIP 改动"
 	}
 
+	teamSection := ""
+	if strings.TrimSpace(snap.TeamContext) != "" {
+		teamSection = "\n【团队已在飞书群/工单确认的口径与分工（重要）】\n" +
+			strings.TrimSpace(snap.TeamContext) +
+			"\n⚠️ 严格遵守上述已确认分工：凡是团队已明确拍板接受、或已明确交接给其他纵线/负责人跟进的事项，**严禁重复报 CHANGES_REQUESTED 阻断本纵线**！\n"
+	}
+
 	prompt := fmt.Sprintf(`你是资深代码审查 Bot（风格参考 KoKLam PR Bot）。请对以下【%s】执行精准、克制、高信噪比的代码审查。
 
 【仓库与分支】
@@ -173,10 +180,10 @@ func (r *Runner) SelfReview(ctx context.Context, repoPath string, snap protocol.
 - 分支：%s（提交：%s）
 - 改动文件（%d 个）：
 %s
-
+%s
 【审查原则】
 1. 只报告真实风险：逻辑 Bug、空指针/越界、并发竞态、资源泄漏、安全漏洞、破坏性接口/数据结构变更、遗漏错误处理。
-2. 不要吹毛求疵（忽略纯格式、命名偏好等无关紧要的噪音）。
+2. 不要吹毛求疵（忽略纯格式、命名偏好等无关紧要的噪音）；更不要对团队已在飞书群明确拍板或已交接给其他纵线的事项反复追问阻断。
 3. 结论分级（四选一）：
    - "PASS"：无阻塞问题，可安全继续或合入
    - "WARN"：有轻微建议/待确认点，但不阻塞
@@ -195,7 +202,7 @@ func (r *Runner) SelfReview(ctx context.Context, repoPath string, snap protocol.
   ],
   "fix_prompt": "若有问题，生成一段可直接粘贴给本地 AI 编程助手的精准修复指令；无问题留空"
 }`, wipTag, snap.RepoName, snap.Branch, snap.CommitMessage, len(snap.ChangedFiles),
-		strings.Join(snap.ChangedFiles, "\n"), truncateDiff(snap.Diff, r.opts.MaxDiffChars))
+		strings.Join(snap.ChangedFiles, "\n"), teamSection, truncateDiff(snap.Diff, r.opts.MaxDiffChars))
 
 	out, usedProv, err := r.execWithFallback(ctx, prov, repoPath, prompt, onLine)
 	if err != nil {

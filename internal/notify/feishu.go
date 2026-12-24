@@ -41,6 +41,7 @@ type FeishuConfig struct {
 	AppSecret           string            `json:"app_secret,omitempty"`
 	ChatID              string            `json:"chat_id,omitempty"`
 	StageChatMap        map[string]string `json:"stage_chat_map,omitempty"`      // Project stage code (e.g. "[汇付]") -> Feishu group chat_id
+	IssueThreads        map[string]string `json:"issue_threads,omitempty"`       // Persisted serialNumber (e.g. UVUN-1901) -> Feishu topic root message_id (om_xxx)
 	AutoFixOnMention    bool              `json:"auto_fix_on_mention,omitempty"` // Automatically trigger coding Agent fix loop when @mentioned in project Feishu group
 	WebhookURL          string            `json:"webhook_url,omitempty"`
 	Secret              string            `json:"secret,omitempty"` // Optional custom webhook signature secret

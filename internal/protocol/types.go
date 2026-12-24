@@ -50,6 +50,7 @@ type ChangeSnapshot struct {
 	ChangedFiles  []string        `json:"changed_files"`
 	RecentCommits []CommitSummary `json:"recent_commits,omitempty"`
 	Diff          string          `json:"diff"`
+	TeamContext   string          `json:"team_context,omitempty"`
 	Fingerprint   string    `json:"fingerprint"`
 	CreatedAt     time.Time `json:"created_at"`
 }

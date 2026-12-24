@@ -265,6 +265,7 @@ func (a *Agent) Start(parentCtx context.Context) error {
 			StageFilter:  a.StageFilter(),
 			FeishuChatID: cfg.Feishu.ChatIDForStage(a.StageFilter()),
 			StageChatMap: cfg.Feishu.StageChatMap,
+			IssueThreads: cfg.Feishu.IssueThreads,
 			MinVersion:   updater.Version,
 		})
 		if fc := notify.NewFeishuClient(cfg.Feishu); fc != nil {
@@ -508,6 +509,18 @@ func (a *Agent) applyTeamSettings(ts *protocol.TeamSettings) {
 			k, v = strings.TrimSpace(k), strings.TrimSpace(v)
 			if k != "" && v != "" && a.cfg.Feishu.StageChatMap[k] != v {
 				a.cfg.Feishu.StageChatMap[k] = v
+				changed = true
+			}
+		}
+	}
+	if len(ts.IssueThreads) > 0 {
+		if a.cfg.Feishu.IssueThreads == nil {
+			a.cfg.Feishu.IssueThreads = make(map[string]string)
+		}
+		for k, v := range ts.IssueThreads {
+			k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+			if k != "" && v != "" && a.cfg.Feishu.IssueThreads[k] != v {
+				a.cfg.Feishu.IssueThreads[k] = v
 				changed = true
 			}
 		}
@@ -829,7 +842,12 @@ func (a *Agent) IssueThreadID(serial string) string {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	if a.state.TeamSettings != nil && a.state.TeamSettings.IssueThreads != nil {
-		return a.state.TeamSettings.IssueThreads[serial]
+		if id := strings.TrimSpace(a.state.TeamSettings.IssueThreads[serial]); id != "" {
+			return id
+		}
+	}
+	if a.cfg.Feishu.IssueThreads != nil {
+		return strings.TrimSpace(a.cfg.Feishu.IssueThreads[serial])
 	}
 	return ""
 }
@@ -846,8 +864,17 @@ func (a *Agent) saveIssueThread(serial, msgID string) {
 		a.state.TeamSettings.IssueThreads = make(map[string]string)
 	}
 	a.state.TeamSettings.IssueThreads[serial] = msgID
+	if a.cfg.Feishu.IssueThreads == nil {
+		a.cfg.Feishu.IssueThreads = make(map[string]string)
+	}
+	a.cfg.Feishu.IssueThreads[serial] = msgID
+	cfgCopy := *a.cfg
+	cfgPath := a.cfgPath
 	a.mu.Unlock()
 
+	if cfgPath != "" {
+		_ = config.Save(cfgPath, &cfgCopy)
+	}
 	go func(k, v string) {
 		_ = a.postJSON(context.Background(), a.hubURL()+"/api/v1/team-settings", protocol.TeamSettings{
 			IssueThreads: map[string]string{k: v},
@@ -1399,6 +1426,13 @@ func (a *Agent) runSelfReview(ctx context.Context, repoPath string, snap protoco
 		}
 	}
 
+	if snap.TeamContext == "" {
+		ik := ""
+		if running.LinkedIssue != nil {
+			ik = running.LinkedIssue.SerialNumber
+		}
+		snap.TeamContext = a.buildReviewTeamContext(ik)
+	}
 	res, usedProv, err := runner.SelfReview(revCtx, repoPath, snap, onLine)
 	if revCtx.Err() != nil && ctx.Err() == nil {
 		// Superseded by a newer commit/scan; mark clean/canceled so it leaves Running state
@@ -1633,6 +1667,9 @@ func (a *Agent) runAutoFixLoop(ctx context.Context, repoPath string, initial pro
 			CreatedAt:     time.Now().UTC(),
 		}
 
+		if newSnap.TeamContext == "" && curReport.LinkedIssue != nil {
+			newSnap.TeamContext = a.buildReviewTeamContext(curReport.LinkedIssue.SerialNumber)
+		}
 		revRes, revProv, revErr := runner.SelfReview(ctx, repoPath, newSnap, onLine)
 		final := running
 		final.Provider = emptyOrStr(revProv, usedProv)
@@ -3077,4 +3114,42 @@ func isCCOnlyMention(text string, selfHints ...string) bool {
 		}
 	}
 	return inCC && !inBody
+}
+
+// buildReviewTeamContext summarizes recent Feishu group decisions & Yunxiao issue notes for the given issueKey
+// so MeshBot's stateless SelfReview does not repeatedly block on already-decided or handed-off items.
+func (a *Agent) buildReviewTeamContext(issueKey string) string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+
+	var lines []string
+	if issueKey != "" {
+		if note := strings.TrimSpace(a.issueNotes[issueKey]); note != "" {
+			lines = append(lines, fmt.Sprintf("- [工单最新进展 %s] %s", issueKey, note))
+		}
+	}
+	collected := 0
+	for _, tm := range a.state.ThreadMessages {
+		if collected >= 6 {
+			break
+		}
+		if strings.Contains(tm.Text, "MeshBot 内网协同状态") || strings.Contains(tm.Text, "跨人代码冲突：") || strings.HasPrefix(strings.TrimSpace(tm.Text), "✅ 已收到（") {
+			continue
+		}
+		if issueKey != "" && !strings.EqualFold(tm.IssueKey, issueKey) && !strings.Contains(strings.ToUpper(tm.Text), strings.ToUpper(issueKey)) {
+			continue
+		}
+		sender := tm.SenderName
+		if sender == "" {
+			sender = "群成员"
+		}
+		txt := strings.TrimSpace(strings.ReplaceAll(tm.Text, "\n", " "))
+		r := []rune(txt)
+		if len(r) > 260 {
+			txt = string(r[:260]) + "…"
+		}
+		lines = append(lines, fmt.Sprintf("- [%s %s] %s", tm.CreatedAt.Local().Format("15:04"), sender, txt))
+		collected++
+	}
+	return strings.Join(lines, "\n")
 }
