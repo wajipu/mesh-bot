@@ -528,6 +528,7 @@ func runInbox(args []string) {
 	_ = fs.Parse(args)
 
 	// Non-blocking read of optional hook JSON payload from stdin (Claude Code / Codex pass {cwd, session_id})
+	isHookInvocation := false
 	if stat, err := os.Stdin.Stat(); err == nil && (stat.Mode()&os.ModeCharDevice) == 0 {
 		done := make(chan []byte, 1)
 		go func() {
@@ -541,7 +542,8 @@ func runInbox(args []string) {
 				CWD       string `json:"cwd"`
 				SessionID string `json:"session_id"`
 			}
-			if json.Unmarshal(raw, &hookIn) == nil {
+			if json.Unmarshal(raw, &hookIn) == nil && (hookIn.CWD != "" || hookIn.SessionID != "") {
+				isHookInvocation = true
 				if *repoDir == "" && strings.TrimSpace(hookIn.CWD) != "" {
 					*repoDir = strings.TrimSpace(hookIn.CWD)
 				}
@@ -617,8 +619,21 @@ func runInbox(args []string) {
 	if tag == "" {
 		tag = "当前任务"
 	}
-	fmt.Printf("\n[MeshBot 飞书群实时新反馈 · %s（共 %d 条，请先核对同事最新口径再继续）]\n", tag, inbox.Count)
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "[MeshBot 飞书群实时新反馈 · %s（共 %d 条，请先核对同事最新口径再继续）]\n", tag, inbox.Count)
 	for _, m := range inbox.Messages {
-		fmt.Printf("- [%s] %s: %s\n", m.CreatedAt, m.Sender, m.Text)
+		fmt.Fprintf(&sb, "- [%s] %s: %s\n", m.CreatedAt, m.Sender, m.Text)
 	}
+	if isHookInvocation {
+		// Claude Code & Codex PostToolUse official JSON format for injecting context directly into the active turn
+		payload := map[string]any{
+			"hookSpecificOutput": map[string]any{
+				"hookEventName":     "PostToolUse",
+				"additionalContext": strings.TrimSpace(sb.String()),
+			},
+		}
+		_ = json.NewEncoder(os.Stdout).Encode(payload)
+		return
+	}
+	fmt.Print("\n" + sb.String())
 }

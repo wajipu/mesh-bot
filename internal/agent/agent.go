@@ -2918,6 +2918,7 @@ func (a *Agent) TriggerFeishuAutoFix(ctx context.Context, issueKey, repoPath, cu
 // ConsumeInbox returns unread Feishu group messages relevant to a live coding Agent's working directory / branch / issue,
 // ensuring multi-session isolation (an Agent in repo A never receives messages for repo B's issue).
 func (a *Agent) ConsumeInbox(repoPath, branch, issueKey, sessionID string, markRead bool) map[string]any {
+	id := a.ResolveIdentity(context.Background())
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
@@ -2967,6 +2968,7 @@ func (a *Agent) ConsumeInbox(repoPath, branch, issueKey, sessionID string, markR
 	}
 
 	cutoff := time.Now().Add(-30 * time.Minute)
+	selfDisplay := strings.ToLower(strings.TrimSpace(a.cfg.DisplayName))
 	var unread []protocol.ThreadMessage
 	for _, tm := range a.state.ThreadMessages {
 		if tm.MessageID == "" || tm.CreatedAt.Before(cutoff) {
@@ -2978,15 +2980,27 @@ func (a *Agent) ConsumeInbox(repoPath, branch, issueKey, sessionID string, markR
 			strings.Contains(tm.Text, "MeshBot 内网协同状态") ||
 			strings.Contains(tm.Text, "跨人代码冲突：") ||
 			strings.HasPrefix(strings.TrimSpace(tm.Text), "✅ 已收到（") ||
-			isCCOnlyMention(tm.Text, a.cfg.DisplayName, "", "") {
+			isCCOnlyMention(tm.Text, selfDisplay, id.YunxiaoName, id.GitName) {
 			continue
 		}
-		// Match by issueKey when known; otherwise only include messages with @mentions
-		if issueKey != "" {
-			if !strings.EqualFold(tm.IssueKey, issueKey) && !strings.Contains(strings.ToUpper(tm.Text), issueKey) {
+		// Check if message directly @mentions this user or their personal CLI bot
+		directlyMentionsMe := false
+		for _, m := range tm.Mentions {
+			ml := strings.ToLower(strings.TrimSpace(m))
+			if ml == "" {
 				continue
 			}
-		} else if len(tm.Mentions) == 0 {
+			if (selfDisplay != "" && (strings.Contains(ml, selfDisplay) || strings.Contains(selfDisplay, ml))) ||
+				(id.YunxiaoName != "" && (strings.Contains(m, id.YunxiaoName) || strings.Contains(id.YunxiaoName, m))) ||
+				(id.GitName != "" && (strings.Contains(ml, strings.ToLower(id.GitName)) || strings.Contains(strings.ToLower(id.GitName), ml))) ||
+				strings.Contains(ml, "飞书 cli") {
+				directlyMentionsMe = true
+				break
+			}
+		}
+		// Match if EITHER linked to this issueKey OR directly @mentions me (even if sender omitted the UVUN-xxxx key)
+		issueMatched := issueKey != "" && (strings.EqualFold(tm.IssueKey, issueKey) || strings.Contains(strings.ToUpper(tm.Text), issueKey))
+		if !issueMatched && !directlyMentionsMe {
 			continue
 		}
 		delivKey := consumerKey + "|" + tm.MessageID
