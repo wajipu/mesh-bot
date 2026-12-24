@@ -2660,8 +2660,14 @@ func (a *Agent) handleThreadMessage(ctx context.Context, tm protocol.ThreadMessa
 	}
 	a.addLog("💬 [%s] %s: %s", tag, sender, tm.Text)
 
+	// Ignore MeshBot's own status cards / self-sent alerts to avoid notification loops,
+	// while still alerting on teammate personal CLI bots (e.g. 杨建的飞书 CLI / 常钢的飞书 CLI).
+	isSelfBotCard := strings.Contains(tm.SenderName, "露娜") ||
+		strings.Contains(tm.Text, "<card title=\"📡 MeshBot") ||
+		strings.Contains(tm.Text, "MeshBot 内网协同状态")
+
 	var notif *protocol.Notification
-	if (mentionedMe || mentionedBot) && tm.SenderType != "bot" {
+	if (mentionedMe || mentionedBot) && !isSelfBotCard && time.Since(tm.CreatedAt) < 3*time.Minute {
 		title := fmt.Sprintf("💬 飞书群 @你 [%s]", tag)
 		if !mentionedMe && mentionedBot {
 			title = fmt.Sprintf("🤖 飞书群 @机器人 [%s]", tag)
@@ -2678,7 +2684,7 @@ func (a *Agent) handleThreadMessage(ctx context.Context, tm protocol.ThreadMessa
 	a.notifyUI(notif)
 
 	// Optional auto-trigger: when enabled, automatically dispatch the bound coding Agent to inspect & fix
-	if autoFixOnMention && (mentionedMe || mentionedBot) && tm.SenderType != "bot" {
+	if autoFixOnMention && (mentionedMe || mentionedBot) && !isSelfBotCard && time.Since(tm.CreatedAt) < 3*time.Minute {
 		coolKey := tm.IssueKey
 		if coolKey == "" {
 			coolKey = tm.RootID

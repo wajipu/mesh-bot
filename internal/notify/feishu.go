@@ -1144,29 +1144,33 @@ func StartLarkCLIListener(
 		chatFetch[chatID] = time.Now()
 		nameMu.Unlock()
 
-		qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		qCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 		defer cancel()
 		out, err := exec.CommandContext(qCtx, bin, "im", "+chat-members-list", "--chat-id", chatID, "--as", "user").Output()
 		if err != nil {
 			return ""
 		}
+		rawJSON := extractFirstJSONObject(string(out))
+		if rawJSON == "" {
+			return ""
+		}
 		var parsed struct {
 			Data struct {
-				Items []struct {
+				Users []struct {
 					MemberID string `json:"member_id"`
 					OpenID   string `json:"open_id"`
 					Name     string `json:"name"`
-				} `json:"items"`
+				} `json:"users"`
+				Bots []struct {
+					MemberID string `json:"member_id"`
+					OpenID   string `json:"open_id"`
+					Name     string `json:"name"`
+				} `json:"bots"`
 			} `json:"data"`
-			Items []struct {
-				MemberID string `json:"member_id"`
-				OpenID   string `json:"open_id"`
-				Name     string `json:"name"`
-			} `json:"items"`
 		}
-		if json.Unmarshal(out, &parsed) == nil {
+		if json.Unmarshal([]byte(rawJSON), &parsed) == nil {
 			nameMu.Lock()
-			for _, it := range append(parsed.Items, parsed.Data.Items...) {
+			for _, it := range append(parsed.Data.Users, parsed.Data.Bots...) {
 				id := strings.TrimSpace(it.MemberID)
 				if id == "" {
 					id = strings.TrimSpace(it.OpenID)
@@ -1181,6 +1185,130 @@ func StartLarkCLIListener(
 		}
 		return ""
 	}
+
+	// Background poller (--as user) every 15s: Feishu platform does NOT deliver im.message.receive_v1
+	// for messages sent by OTHER bots (e.g. 杨建的飞书 CLI / 常钢的飞书 CLI). Polling +chat-messages-list
+	// as the logged-in user captures both human and teammate-bot messages + backfills recent context on start.
+	go func() {
+		pollOnce := func() {
+			if allowedChats == nil || onMsg == nil {
+				return
+			}
+			chats := allowedChats()
+			for chatID := range chats {
+				if ctx.Err() != nil {
+					return
+				}
+				qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+				out, err := exec.CommandContext(qCtx, bin, "im", "+chat-messages-list", "--chat-id", chatID, "--page-size", "10", "--as", "user").Output()
+				cancel()
+				if err != nil {
+					continue
+				}
+				rawJSON := extractFirstJSONObject(string(out))
+				if rawJSON == "" {
+					continue
+				}
+				var resp struct {
+					Data struct {
+						Messages []struct {
+							MessageID  string `json:"message_id"`
+							ChatID     string `json:"chat_id"`
+							RootID     string `json:"root_id"`
+							ParentID   string `json:"parent_id"`
+							ReplyTo    string `json:"reply_to"`
+							Content    string `json:"content"`
+							CreateTime string `json:"create_time"`
+							Deleted    bool   `json:"deleted"`
+							Sender     struct {
+								ID         string `json:"id"`
+								Name       string `json:"name"`
+								SenderType string `json:"sender_type"`
+							} `json:"sender"`
+							Mentions []struct {
+								ID   string `json:"id"`
+								Key  string `json:"key"`
+								Name string `json:"name"`
+							} `json:"mentions"`
+						} `json:"messages"`
+					} `json:"data"`
+				}
+				if err := json.Unmarshal([]byte(rawJSON), &resp); err != nil {
+					continue
+				}
+				// Iterate oldest -> newest so root_id inheritance works cleanly
+				for i := len(resp.Data.Messages) - 1; i >= 0; i-- {
+					m := resp.Data.Messages[i]
+					if m.Deleted || m.MessageID == "" {
+						continue
+					}
+					text := cleanLarkRichContent(m.Content)
+					if text == "" {
+						continue
+					}
+					var mentions []string
+					for _, mn := range m.Mentions {
+						name := strings.TrimSpace(mn.Name)
+						if name == "" && mn.ID != "" {
+							name = resolveNameViaCLI(chatID, mn.ID)
+						}
+						if name != "" {
+							mentions = append(mentions, name)
+							if mn.Key != "" {
+								text = strings.ReplaceAll(text, mn.Key, "@"+name)
+							}
+						}
+					}
+					senderName := strings.TrimSpace(m.Sender.Name)
+					if senderName == "" && m.Sender.ID != "" {
+						senderName = resolveNameViaCLI(chatID, m.Sender.ID)
+					}
+					parentID := m.ParentID
+					if parentID == "" {
+						parentID = m.ReplyTo
+					}
+					rootID := m.RootID
+					if rootID == "" {
+						rootID = parentID
+					}
+					createdAt := time.Now().UTC()
+					if t, err := time.ParseInLocation("2006-01-02 15:04", strings.TrimSpace(m.CreateTime), time.Local); err == nil {
+						createdAt = t.UTC()
+					}
+					onMsg(protocol.ThreadMessage{
+						MessageID:  m.MessageID,
+						ChatID:     chatID,
+						RootID:     rootID,
+						ParentID:   parentID,
+						SenderID:   m.Sender.ID,
+						SenderName: senderName,
+						SenderType: m.Sender.SenderType,
+						Mentions:   mentions,
+						Text:       text,
+						CreatedAt:  createdAt,
+					})
+				}
+			}
+		}
+
+		// Initial backfill shortly after start, then poll every 15s
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(2 * time.Second):
+		}
+		pollOnce()
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				pollOnce()
+			}
+		}
+	}()
 
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
@@ -1259,4 +1387,41 @@ func StartLarkCLIListener(
 	}
 
 	return cmd.Wait()
+}
+
+func extractFirstJSONObject(s string) string {
+	idx := strings.Index(s, "{")
+	if idx < 0 {
+		return ""
+	}
+	return strings.TrimSpace(s[idx:])
+}
+
+// cleanLarkRichContent converts `<at user_id="...">Name</at>` tags into `@Name` and strips empty at tags.
+func cleanLarkRichContent(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	for {
+		start := strings.Index(s, "<at ")
+		if start < 0 {
+			break
+		}
+		endTag := strings.Index(s[start:], "</at>")
+		if endTag < 0 {
+			break
+		}
+		gt := strings.Index(s[start:start+endTag], ">")
+		if gt < 0 {
+			break
+		}
+		inner := strings.TrimSpace(s[start+gt+1 : start+endTag])
+		repl := ""
+		if inner != "" {
+			repl = "@" + inner
+		}
+		s = s[:start] + repl + s[start+endTag+5:]
+	}
+	return strings.TrimSpace(s)
 }
