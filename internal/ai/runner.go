@@ -430,7 +430,7 @@ func (r *Runner) execCLIWrite(ctx context.Context, provider, workDir, prompt str
 	var cmd *exec.Cmd
 	switch provider {
 	case "codex":
-		args := []string{"exec", "--ephemeral", "--full-auto", "--skip-git-repo-check", "-c", `approvals_reviewer="auto_review"`}
+		args := []string{"exec", "--ephemeral", "--approve-for-me", "--skip-git-repo-check"}
 		if r.opts.Model != "" {
 			args = append(args, "-m", r.opts.Model)
 		}

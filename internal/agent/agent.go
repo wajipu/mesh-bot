@@ -2655,7 +2655,7 @@ func (a *Agent) handleThreadMessage(ctx context.Context, tm protocol.ThreadMessa
 			(id.GitName != "" && (strings.Contains(ml, strings.ToLower(id.GitName)) || strings.Contains(strings.ToLower(id.GitName), ml))) {
 			mentionedMe = true
 		}
-		if strings.Contains(m, "露娜") || strings.Contains(ml, "meshbot") || strings.Contains(ml, "bot") || strings.Contains(ml, "luna") {
+		if strings.Contains(m, "露娜") || strings.Contains(ml, "meshbot") || strings.Contains(ml, "bot") || strings.Contains(ml, "luna") || strings.Contains(ml, "飞书 cli") || strings.Contains(ml, "lark") {
 			mentionedBot = true
 		}
 	}
@@ -2713,9 +2713,21 @@ func (a *Agent) handleThreadMessage(ctx context.Context, tm protocol.ThreadMessa
 		if shouldTrigger {
 			a.mentionFixAt[coolKey] = time.Now()
 		}
+		feishuCfg := a.cfg.Feishu
 		a.mu.Unlock()
 		if shouldTrigger {
 			go func() {
+				// Reply a quick ack in the Feishu thread when explicitly @mentioned so the user sees immediate feedback
+				replyTarget := tm.RootID
+				if replyTarget == "" {
+					replyTarget = tm.MessageID
+				}
+				if replyTarget != "" && feishuCfg.Enabled {
+					if fc := notify.NewFeishuClient(feishuCfg); fc != nil {
+						ack := fmt.Sprintf("✅ 已收到（%s），已同步到看板并启动 Agent 自动排查修复，可在 MeshBot 状态栏「执行中」查看进度。", tag)
+						_ = fc.ReplyInThread(context.Background(), replyTarget, ack)
+					}
+				}
 				if err := a.TriggerFeishuAutoFix(ctx, tm.IssueKey, "", ""); err != nil {
 					a.addLog("⚠️ 飞书 @反馈自动修复启动失败: %v", err)
 				}
