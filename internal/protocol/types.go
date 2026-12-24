@@ -176,6 +176,7 @@ const (
 type ThreadMessage struct {
 	MessageID  string    `json:"message_id"`
 	RootID     string    `json:"root_id,omitempty"`
+	ParentID   string    `json:"parent_id,omitempty"`
 	IssueKey   string    `json:"issue_key,omitempty"`
 	SenderID   string    `json:"sender_id,omitempty"`
 	SenderName string    `json:"sender_name,omitempty"`

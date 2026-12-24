@@ -1932,8 +1932,8 @@ func (a *Agent) handleHubEvent(ctx context.Context, evtType protocol.HubEventTyp
 		}
 		a.mu.Lock()
 		a.state.ThreadMessages = append([]protocol.ThreadMessage{tm}, a.state.ThreadMessages...)
-		if len(a.state.ThreadMessages) > 100 {
-			a.state.ThreadMessages = a.state.ThreadMessages[:100]
+		if len(a.state.ThreadMessages) > 200 {
+			a.state.ThreadMessages = a.state.ThreadMessages[:200]
 		}
 		selfDisplay := strings.ToLower(strings.TrimSpace(a.cfg.DisplayName))
 		a.mu.Unlock()

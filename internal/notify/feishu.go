@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	lark "github.com/larksuite/oapi-sdk-go/v3"
@@ -64,9 +65,12 @@ type BotCallbacks struct {
 
 // FeishuClient sends interactive cards and optionally runs a WebSocket long-connection listener.
 type FeishuClient struct {
-	cfg        FeishuConfig
-	httpClient *http.Client
-	sdkClient  *lark.Client
+	cfg           FeishuConfig
+	httpClient    *http.Client
+	sdkClient     *lark.Client
+	mu            sync.RWMutex
+	memberNames   map[string]string    // open_id -> display name
+	memberFetched map[string]time.Time // chat_id -> last fetch time
 }
 
 // NewFeishuClient constructs a FeishuClient. Returns nil if disabled or no transport (lark-cli / App / Webhook) is configured.
@@ -85,9 +89,11 @@ func NewFeishuClient(cfg FeishuConfig) *FeishuClient {
 		sdk = lark.NewClient(strings.TrimSpace(cfg.AppID), strings.TrimSpace(cfg.AppSecret))
 	}
 	return &FeishuClient{
-		cfg:        cfg,
-		httpClient: &http.Client{Timeout: 12 * time.Second},
-		sdkClient:  sdk,
+		cfg:           cfg,
+		httpClient:    &http.Client{Timeout: 12 * time.Second},
+		sdkClient:     sdk,
+		memberNames:   make(map[string]string),
+		memberFetched: make(map[string]time.Time),
 	}
 }
 
@@ -242,11 +248,11 @@ func (c *FeishuClient) handleMessage(ctx context.Context, event *larkim.P2Messag
 	}
 	chatID := *msg.ChatId
 
-	var contentObj struct {
-		Text string `json:"text"`
+	msgType := ""
+	if msg.MessageType != nil {
+		msgType = *msg.MessageType
 	}
-	_ = json.Unmarshal([]byte(*msg.Content), &contentObj)
-	rawText := strings.TrimSpace(contentObj.Text)
+	rawText := extractIncomingText(msgType, *msg.Content)
 
 	// Extract real @mention names & replace Feishu @_user_N placeholders with @Name
 	var mentions []string
@@ -276,13 +282,17 @@ func (c *FeishuClient) handleMessage(ctx context.Context, event *larkim.P2Messag
 		if msg.MessageId != nil {
 			tm.MessageID = *msg.MessageId
 		}
+		if msg.ParentId != nil && *msg.ParentId != "" {
+			tm.ParentID = *msg.ParentId
+		}
 		if msg.RootId != nil && *msg.RootId != "" {
 			tm.RootID = *msg.RootId
-		} else if msg.ParentId != nil && *msg.ParentId != "" {
-			tm.RootID = *msg.ParentId
+		} else if tm.ParentID != "" {
+			tm.RootID = tm.ParentID
 		}
 		if event.Event.Sender != nil && event.Event.Sender.SenderId != nil && event.Event.Sender.SenderId.OpenId != nil {
 			tm.SenderID = *event.Event.Sender.SenderId.OpenId
+			tm.SenderName = c.resolveSenderName(ctx, chatID, tm.SenderID)
 		}
 		cb.OnGroupMessage(tm)
 	}
@@ -917,4 +927,112 @@ func truncateRunes(s string, max int) string {
 		return s
 	}
 	return string(r[:max]) + "…"
+}
+
+// extractIncomingText parses both plain "text" and rich-text "post" Feishu message payloads.
+func extractIncomingText(msgType, content string) string {
+	content = strings.TrimSpace(content)
+	if content == "" {
+		return ""
+	}
+	if msgType == "post" {
+		var postObj struct {
+			Title   string `json:"title"`
+			Content [][]struct {
+				Tag      string `json:"tag"`
+				Text     string `json:"text"`
+				UserName string `json:"user_name"`
+				Href     string `json:"href"`
+			} `json:"content"`
+		}
+		if err := json.Unmarshal([]byte(content), &postObj); err == nil {
+			var lines []string
+			if t := strings.TrimSpace(postObj.Title); t != "" {
+				lines = append(lines, t)
+			}
+			for _, para := range postObj.Content {
+				var segs []string
+				for _, el := range para {
+					switch el.Tag {
+					case "text":
+						if el.Text != "" {
+							segs = append(segs, el.Text)
+						}
+					case "at":
+						if el.UserName != "" {
+							segs = append(segs, "@"+el.UserName)
+						} else if el.Text != "" {
+							segs = append(segs, el.Text)
+						}
+					case "a":
+						if el.Text != "" {
+							segs = append(segs, el.Text)
+						} else if el.Href != "" {
+							segs = append(segs, el.Href)
+						}
+					}
+				}
+				if line := strings.TrimSpace(strings.Join(segs, "")); line != "" {
+					lines = append(lines, line)
+				}
+			}
+			if len(lines) > 0 {
+				return strings.Join(lines, "\n")
+			}
+		}
+	}
+	var textObj struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal([]byte(content), &textObj); err == nil && strings.TrimSpace(textObj.Text) != "" {
+		return strings.TrimSpace(textObj.Text)
+	}
+	return ""
+}
+
+// resolveSenderName resolves a Feishu open_id to a human display name using a cached chat-members lookup.
+func (c *FeishuClient) resolveSenderName(ctx context.Context, chatID, openID string) string {
+	openID = strings.TrimSpace(openID)
+	if openID == "" {
+		return ""
+	}
+	c.mu.RLock()
+	if name, ok := c.memberNames[openID]; ok && name != "" {
+		c.mu.RUnlock()
+		return name
+	}
+	lastFetch := c.memberFetched[chatID]
+	c.mu.RUnlock()
+
+	if c.sdkClient == nil || chatID == "" || time.Since(lastFetch) < 10*time.Minute {
+		return ""
+	}
+
+	c.mu.Lock()
+	c.memberFetched[chatID] = time.Now()
+	c.mu.Unlock()
+
+	fetchCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	req := larkim.NewGetChatMembersReqBuilder().
+		ChatId(chatID).
+		MemberIdType("open_id").
+		PageSize(100).
+		Build()
+	resp, err := c.sdkClient.Im.ChatMembers.Get(fetchCtx, req)
+	if err != nil || !resp.Success() || resp.Data == nil {
+		return ""
+	}
+	c.mu.Lock()
+	for _, item := range resp.Data.Items {
+		if item == nil || item.MemberId == nil || item.Name == nil {
+			continue
+		}
+		if id, name := strings.TrimSpace(*item.MemberId), strings.TrimSpace(*item.Name); id != "" && name != "" {
+			c.memberNames[id] = name
+		}
+	}
+	name := c.memberNames[openID]
+	c.mu.Unlock()
+	return name
 }

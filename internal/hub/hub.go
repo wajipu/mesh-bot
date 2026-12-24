@@ -246,17 +246,37 @@ func (h *Hub) RecordThreadMessage(tm protocol.ThreadMessage) {
 			}
 		}
 	}
+	if tm.IssueKey == "" && (tm.RootID != "" || tm.ParentID != "") {
+		for _, prev := range h.threadMessages {
+			if prev.IssueKey == "" {
+				continue
+			}
+			if (tm.RootID != "" && (prev.MessageID == tm.RootID || prev.RootID == tm.RootID)) ||
+				(tm.ParentID != "" && prev.MessageID == tm.ParentID) {
+				tm.IssueKey = prev.IssueKey
+				break
+			}
+		}
+	}
 	if tm.IssueKey == "" {
 		if m := hubIssueKeyRe.FindStringSubmatch(strings.ToUpper(tm.Text)); len(m) == 2 {
 			tm.IssueKey = m[1]
+		}
+	}
+	if tm.SenderName == "" && tm.SenderID != "" {
+		for _, prev := range h.threadMessages {
+			if prev.SenderID == tm.SenderID && prev.SenderName != "" {
+				tm.SenderName = prev.SenderName
+				break
+			}
 		}
 	}
 	if tm.CreatedAt.IsZero() {
 		tm.CreatedAt = time.Now().UTC()
 	}
 	h.threadMessages = append([]protocol.ThreadMessage{tm}, h.threadMessages...)
-	if len(h.threadMessages) > 100 {
-		h.threadMessages = h.threadMessages[:100]
+	if len(h.threadMessages) > 200 {
+		h.threadMessages = h.threadMessages[:200]
 	}
 	h.mu.Unlock()
 

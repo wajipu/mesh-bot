@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -257,6 +258,19 @@ func toolDefinitions() []map[string]any {
 				},
 			},
 		},
+		{
+			"name":        "mesh_thread_context",
+			"description": "读取飞书研发群实时监听到的协作会话与 @我 / @露娜 上下文（按话题串聚合：包含原消息、全部引用回复、发信人姓名、@提及对象与关联云效工单号）。当需要读取同事在群里刚拍板的方案、反馈的问题或恢复阻塞任务时调用。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"issue_key":    map[string]any{"type": "string", "description": "可选：按云效工单编号过滤（如 UVUN-1901）"},
+					"mention_only": map[string]any{"type": "boolean", "description": "可选：仅返回包含 @当前用户 或 @露娜/@MeshBot 的话题串及其完整上下文"},
+					"query":        map[string]any{"type": "string", "description": "可选：关键词搜索（匹配正文、发信人或 @对象）"},
+					"limit":        map[string]any{"type": "integer", "description": "可选：最多返回多少条话题串（默认 15）"},
+				},
+			},
+		},
 	}
 }
 
@@ -414,6 +428,20 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		}
 		return resp, false
 
+	case "mesh_thread_context":
+		st, err := s.fetchState(ctx)
+		if err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+		issueKey, _ := args["issue_key"].(string)
+		mentionOnly, _ := args["mention_only"].(bool)
+		query, _ := args["query"].(string)
+		limit := 15
+		if v, ok := args["limit"].(float64); ok && int(v) > 0 {
+			limit = int(v)
+		}
+		return buildThreadContext(st, issueKey, mentionOnly, query, limit), false
+
 	default:
 		return map[string]any{"error": "unknown tool: " + name}, true
 	}
@@ -531,4 +559,149 @@ func anyRunning(st *protocol.HubState) bool {
 		}
 	}
 	return false
+}
+
+// buildThreadContext aggregates Feishu group/thread messages into chronological conversation threads
+// so coding Agents can pull complete @mention / teammate feedback context directly into their session.
+func buildThreadContext(st *protocol.HubState, issueKey string, mentionOnly bool, query string, limit int) map[string]any {
+	if st == nil {
+		return map[string]any{"total_threads": 0, "threads": []any{}}
+	}
+	issueKey = strings.ToUpper(strings.TrimSpace(issueKey))
+	queryLower := strings.ToLower(strings.TrimSpace(query))
+	selfName := ""
+	if st.SelfPeer != nil {
+		selfName = strings.ToLower(strings.TrimSpace(st.SelfPeer.DisplayName))
+	}
+
+	// Group messages by root conversation key (RootID if present, otherwise MessageID).
+	type threadBucket struct {
+		rootID       string
+		issueKey     string
+		mentionedMe  bool
+		mentionedBot bool
+		latestAt     time.Time
+		messages     []protocol.ThreadMessage
+	}
+	buckets := make(map[string]*threadBucket)
+	for _, tm := range st.ThreadMessages {
+		key := tm.RootID
+		if key == "" {
+			key = tm.MessageID
+		}
+		if key == "" {
+			key = "misc"
+		}
+		b, ok := buckets[key]
+		if !ok {
+			b = &threadBucket{rootID: key}
+			buckets[key] = b
+		}
+		b.messages = append(b.messages, tm)
+		if b.issueKey == "" && tm.IssueKey != "" {
+			b.issueKey = strings.ToUpper(tm.IssueKey)
+		}
+		if tm.CreatedAt.After(b.latestAt) {
+			b.latestAt = tm.CreatedAt
+		}
+		for _, m := range tm.Mentions {
+			ml := strings.ToLower(strings.TrimSpace(m))
+			if ml == "" {
+				continue
+			}
+			if selfName != "" && (strings.Contains(ml, selfName) || strings.Contains(selfName, ml)) {
+				b.mentionedMe = true
+			}
+			if strings.Contains(m, "露娜") || strings.Contains(ml, "meshbot") || strings.Contains(ml, "luna") {
+				b.mentionedBot = true
+			}
+		}
+	}
+
+	// Sort threads newest-first by latest message timestamp.
+	var list []*threadBucket
+	for _, b := range buckets {
+		if issueKey != "" && b.issueKey != issueKey {
+			// Also check if any message text mentions the issueKey directly
+			found := false
+			for _, m := range b.messages {
+				if strings.Contains(strings.ToUpper(m.Text), issueKey) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				continue
+			}
+		}
+		if mentionOnly && !b.mentionedMe && !b.mentionedBot {
+			// Fallback: check if any message in the thread has @mentions when selfName isn't matched (e.g. Chinese full name)
+			hasAnyMention := false
+			for _, m := range b.messages {
+				if len(m.Mentions) > 0 {
+					hasAnyMention = true
+					break
+				}
+			}
+			if !hasAnyMention {
+				continue
+			}
+		}
+		if queryLower != "" {
+			matched := false
+			for _, m := range b.messages {
+				if strings.Contains(strings.ToLower(m.Text), queryLower) ||
+					strings.Contains(strings.ToLower(m.SenderName), queryLower) ||
+					strings.Contains(strings.ToLower(strings.Join(m.Mentions, " ")), queryLower) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		// Order messages chronologically (oldest -> newest) inside each thread for natural reading
+		sort.Slice(b.messages, func(i, j int) bool {
+			return b.messages[i].CreatedAt.Before(b.messages[j].CreatedAt)
+		})
+		list = append(list, b)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].latestAt.After(list[j].latestAt)
+	})
+	if limit > 0 && len(list) > limit {
+		list = list[:limit]
+	}
+
+	threadsOut := make([]map[string]any, 0, len(list))
+	for _, b := range list {
+		msgs := make([]map[string]any, 0, len(b.messages))
+		for _, m := range b.messages {
+			sender := m.SenderName
+			if sender == "" {
+				sender = m.SenderID
+			}
+			msgs = append(msgs, map[string]any{
+				"message_id":  m.MessageID,
+				"sender":      sender,
+				"mentions":    m.Mentions,
+				"text":        m.Text,
+				"created_at":  m.CreatedAt.Local().Format("2006-01-02 15:04:05"),
+			})
+		}
+		threadsOut = append(threadsOut, map[string]any{
+			"root_id":       b.rootID,
+			"issue_key":     b.issueKey,
+			"mentioned_me":  b.mentionedMe,
+			"mentioned_bot": b.mentionedBot,
+			"message_count": len(msgs),
+			"latest_at":     b.latestAt.Local().Format("2006-01-02 15:04:05"),
+			"messages":      msgs,
+		})
+	}
+	return map[string]any{
+		"total_threads": len(threadsOut),
+		"threads":       threadsOut,
+	}
 }
