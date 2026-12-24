@@ -2723,8 +2723,12 @@ func (a *Agent) handleThreadMessage(ctx context.Context, tm protocol.ThreadMessa
 		strings.Contains(tm.Text, "接口/口径需拍板：") ||
 		strings.HasPrefix(strings.TrimSpace(tm.Text), "✅ 已收到（")
 
+	// Ignore CC-only FYI messages (e.g. "抄送：@阿卜杜瓦吉普..." where the user is only listed in the CC footer
+	// and not directly addressed in the main body) so other vertical lines' review reports don't cause false alerts.
+	ccOnly := isCCOnlyMention(tm.Text, selfDisplay, id.YunxiaoName, id.GitName)
+
 	var notif *protocol.Notification
-	if (mentionedMe || mentionedBot) && !isSelfBotCard && time.Since(tm.CreatedAt) < 3*time.Minute {
+	if (mentionedMe || mentionedBot) && !isSelfBotCard && !ccOnly && time.Since(tm.CreatedAt) < 3*time.Minute {
 		title := fmt.Sprintf("💬 飞书群 @你 [%s]", tag)
 		if !mentionedMe && mentionedBot {
 			title = fmt.Sprintf("🤖 飞书群 @机器人 [%s]", tag)
@@ -2741,7 +2745,7 @@ func (a *Agent) handleThreadMessage(ctx context.Context, tm protocol.ThreadMessa
 	a.notifyUI(notif)
 
 	// Optional auto-trigger: when enabled, automatically dispatch the bound coding Agent to inspect & fix
-	if autoFixOnMention && (mentionedMe || mentionedBot) && !isSelfBotCard && time.Since(tm.CreatedAt) < 3*time.Minute {
+	if autoFixOnMention && (mentionedMe || mentionedBot) && !isSelfBotCard && !ccOnly && time.Since(tm.CreatedAt) < 3*time.Minute {
 		coolKey := tm.IssueKey
 		if coolKey == "" {
 			coolKey = tm.RootID
@@ -2968,8 +2972,13 @@ func (a *Agent) ConsumeInbox(repoPath, branch, issueKey, sessionID string, markR
 		if tm.MessageID == "" || tm.CreatedAt.Before(cutoff) {
 			continue
 		}
-		// Skip MeshBot's own status cards
-		if strings.Contains(tm.SenderName, "露娜") || strings.Contains(tm.Text, "MeshBot 内网协同状态") {
+		// Skip MeshBot's own status cards & CC-only FYI reports from other vertical lines
+		if strings.TrimSpace(tm.SenderName) == "飞书 CLI" ||
+			strings.Contains(tm.SenderName, "露娜") ||
+			strings.Contains(tm.Text, "MeshBot 内网协同状态") ||
+			strings.Contains(tm.Text, "跨人代码冲突：") ||
+			strings.HasPrefix(strings.TrimSpace(tm.Text), "✅ 已收到（") ||
+			isCCOnlyMention(tm.Text, a.cfg.DisplayName, "", "") {
 			continue
 		}
 		// Match by issueKey when known; otherwise only include messages with @mentions
@@ -3015,4 +3024,33 @@ func (a *Agent) ConsumeInbox(repoPath, branch, issueKey, sessionID string, markR
 		"repo":      resolvedRepo,
 		"messages":  msgs,
 	}
+}
+
+// isCCOnlyMention returns true when a Feishu message has a "抄送" (CC) section and the user
+// (or their bot) is ONLY mentioned inside that CC section rather than in the main body.
+func isCCOnlyMention(text string, selfHints ...string) bool {
+	idx := strings.Index(text, "抄送")
+	if idx < 0 {
+		return false
+	}
+	body := strings.ToLower(text[:idx])
+	ccPart := strings.ToLower(text[idx:])
+	// If the main body already explicitly mentions the user or their bot, it's NOT CC-only.
+	checks := []string{"@飞书 cli", "飞书 cli"}
+	for _, h := range selfHints {
+		if hl := strings.ToLower(strings.TrimSpace(h)); hl != "" {
+			checks = append(checks, hl)
+		}
+	}
+	inBody := false
+	inCC := false
+	for _, k := range checks {
+		if strings.Contains(body, k) {
+			inBody = true
+		}
+		if strings.Contains(ccPart, k) {
+			inCC = true
+		}
+	}
+	return inCC && !inBody
 }
