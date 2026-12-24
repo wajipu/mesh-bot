@@ -365,7 +365,7 @@ func (r *Runner) execResumeSession(ctx context.Context, kind, sessID, workDir, p
 		cmd = exec.CommandContext(runCtx, bin, args...)
 		cmd.Stdin = strings.NewReader(prompt)
 	case "codex":
-		args := []string{"exec", "resume", sessID, "-"}
+		args := []string{"exec", "resume", "-c", `approvals_reviewer="auto_review"`, sessID, "-"}
 		cmd = exec.CommandContext(runCtx, bin, args...)
 		cmd.Stdin = strings.NewReader(prompt)
 	default:
@@ -430,7 +430,7 @@ func (r *Runner) execCLIWrite(ctx context.Context, provider, workDir, prompt str
 	var cmd *exec.Cmd
 	switch provider {
 	case "codex":
-		args := []string{"exec", "--ephemeral", "--skip-git-repo-check", "-s", "workspace-write"}
+		args := []string{"exec", "--ephemeral", "--full-auto", "--skip-git-repo-check", "-c", `approvals_reviewer="auto_review"`}
 		if r.opts.Model != "" {
 			args = append(args, "-m", r.opts.Model)
 		}

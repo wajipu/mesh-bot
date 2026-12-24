@@ -1040,9 +1040,18 @@ func (u *appUI) renderKanbanTab(c *ui.Context, th *ui.Theme, st protocol.HubStat
 	for _, key := range taskOrder {
 		tc := taskMap[key]
 
-		// Strictly isolate Kanban cards to the global project/stage code so unrelated tasks never mix in
+		// Strictly isolate Kanban cards to the global project/stage code so unrelated tasks never mix in,
+		// EXCEPT always surface cards that currently have an actively running self-review / auto-fix.
 		if stageLower != "" {
-			matched := strings.Contains(strings.ToLower(tc.issueTitle), stageLower) ||
+			hasActiveRun := false
+			for _, rep := range tc.replies {
+				if rep.isRunning {
+					hasActiveRun = true
+					break
+				}
+			}
+			matched := hasActiveRun ||
+				strings.Contains(strings.ToLower(tc.issueTitle), stageLower) ||
 				strings.Contains(strings.ToLower(tc.issueKey), stageLower) ||
 				strings.Contains(strings.ToLower(tc.branch), stageLower)
 			if !matched {

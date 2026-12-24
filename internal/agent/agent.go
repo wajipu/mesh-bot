@@ -1549,6 +1549,7 @@ func (a *Agent) runAutoFixLoop(ctx context.Context, repoPath string, initial pro
 			RepoID:      curReport.RepoID,
 			RepoName:    curReport.RepoName,
 			Branch:      curReport.Branch,
+			LinkedIssue: curReport.LinkedIssue,
 			Status:      protocol.ReviewRunning,
 			Stage:       fmt.Sprintf("自动修复第 %d/%d 轮 (%s)...", round, maxRounds, prov),
 			Summary:     fmt.Sprintf("正在原地修复 %s 的自检问题（第 %d/%d 轮）...", curReport.RepoName, round, maxRounds),
@@ -2823,6 +2824,10 @@ func (a *Agent) TriggerFeishuAutoFix(ctx context.Context, issueKey, repoPath, cu
 	if issueKey != "" {
 		summary = fmt.Sprintf("[%s] 响应飞书群 @反馈自动排查与修复", issueKey)
 	}
+	var linked *protocol.LinkedIssue
+	if issueKey != "" {
+		linked = &protocol.LinkedIssue{SerialNumber: issueKey}
+	}
 	synth := protocol.ReviewReport{
 		ReportID:     newID("feishu-fix"),
 		PeerID:       selfID,
@@ -2830,6 +2835,7 @@ func (a *Agent) TriggerFeishuAutoFix(ctx context.Context, issueKey, repoPath, cu
 		RepoID:       repoID,
 		RepoName:     repoName,
 		Branch:       branch,
+		LinkedIssue:  linked,
 		AgentSession: agentSession,
 		Status:       protocol.ReviewIssues,
 		Summary:      summary,
