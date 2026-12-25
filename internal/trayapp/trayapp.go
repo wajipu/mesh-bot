@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"os"
 	"os/exec"
 	"runtime"
 	"sort"
@@ -67,8 +68,9 @@ type appUI struct {
 	lastSyncedStage   string
 	forceUpdTriggered bool
 	expandedTasks     map[string]bool
-	toastText        string
-	toastExp         time.Time
+	toastText         string
+	toastExp          time.Time
+	onQuit            func()
 }
 
 // Run launches the pure-Go MyGo macOS status bar Popover application backed by the given Agent.
@@ -89,7 +91,23 @@ func Run(ctx context.Context, ag *agent.Agent) error {
 		trayMu   sync.Mutex
 		tray     *mygo.Tray
 		lastMood MascotMood = -1
+		quitting bool
 	)
+	quitApp := func() {
+		trayMu.Lock()
+		if quitting {
+			trayMu.Unlock()
+			return
+		}
+		quitting = true
+		trayMu.Unlock()
+		go func() {
+			ag.Stop()
+			os.Exit(0)
+		}()
+		mygo.App.Quit()
+	}
+	viewModel.onQuit = quitApp
 
 	refreshUI := func(st protocol.HubState, notif *protocol.Notification) {
 		viewModel.mu.Lock()
@@ -188,6 +206,12 @@ func Run(ctx context.Context, ag *agent.Agent) error {
 			Content:      ui.View(viewModel.render),
 		})
 		fly.OnClose(func(e *mygo.CloseEvent) {
+			trayMu.Lock()
+			q := quitting
+			trayMu.Unlock()
+			if q {
+				return
+			}
 			e.PreventDefault()
 			fly.Hide()
 		})
@@ -227,7 +251,7 @@ func Run(ctx context.Context, ag *agent.Agent) error {
 				{
 					Label: "退出 MeshBot",
 					Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-						mygo.App.Quit()
+						quitApp()
 					},
 				},
 			}))
@@ -662,7 +686,15 @@ func (u *appUI) render(c *ui.Context) {
 					u.showToast("已复制 Hub 地址")
 				}
 				if ui.Button(c, "退出").Clicked() {
-					mygo.App.Quit()
+					if u.onQuit != nil {
+						u.onQuit()
+					} else {
+						go func() {
+							u.ag.Stop()
+							os.Exit(0)
+						}()
+						mygo.App.Quit()
+					}
 				}
 			})
 		})
